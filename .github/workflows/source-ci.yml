@@ -489,13 +489,14 @@ jobs:
             exit 1
           fi
 
-      - name: Enable KVM permissions if present
+      - name: Enable KVM permissions and Pillow for visual gate
         run: |
           if [ -e /dev/kvm ]; then
             echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
             sudo udevadm control --reload-rules
             sudo udevadm trigger --name-match=kvm
           fi
+          python3 -c 'import PIL' >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
 
       - name: Run Android API 34 Emulator and capture screenshots + video
         uses: reactivecircus/android-emulator-runner@v2
@@ -537,6 +538,27 @@ jobs:
             "$RUNNER_TEMP/release_out/android-visual-preview.tar.gz.enc.sha256" \
             --repo "${{ github.repository }}" --clobber
           echo "- **android-visual-verify**: captured screenshots + MP4 demo, encrypted to Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce Android Visual Parity Gate
+        run: |
+          set -euo pipefail
+          REPORT="$RUNNER_TEMP/android_preview/visual_gate_report.json"
+          if [ ! -f "$REPORT" ]; then
+            echo "::error::visual_gate_report.json missing!"
+            exit 1
+          fi
+          cat "$REPORT"
+          {
+            echo "### Android Visual Parity Gate"
+            echo '```json'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          PASSED="$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("passed") else "false")' "$REPORT")"
+          if [ "$PASSED" != "true" ]; then
+            echo "::error::Android Visual Parity Gate FAILED — see visual_comparison_sheet.png in Release ${{ inputs.release_tag }}"
+            exit 1
+          fi
 
       - name: Cleanup private workspace and previews
         if: always()
