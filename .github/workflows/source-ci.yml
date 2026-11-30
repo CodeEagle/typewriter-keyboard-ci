@@ -208,13 +208,20 @@ jobs:
               break
             fi
           done
-          if ! swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
+          SKIP_ARGS=()
+          META_NOTE=""
+          if ! swift -e 'import Metal; import Foundation; exit(MTLCreateSystemDefaultDevice() != nil ? 0 : 1)' 2>/dev/null; then
+            echo "Headless VM without Metal GPU detected; skipping 3 Metal-pixel tests (running all IME/Glide/Geometry/Spring/UI tests)"
+            SKIP_ARGS=(--skip "testAll32KeysCascadingLinkageZeroBottomOverrunArmHighlightsAndStationarySpaceYokes|testThreeStageCascadingMechanicsNanoBananaPBRSharpTextAndQuickPathComet|testTrue3DKinematicBottomLinkageAndDefaultKeyWearProgression")
+            META_NOTE=" [headless-no-metal: 3 GPU pixel tests skipped]"
+          fi
+          if ! swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
             echo "::error::swift test failed"
             grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
             exit 1
           fi
           grep -E "(Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 30 || true
-          echo "- **ios-swiftpm (swift test -c release)**: passed ($SHORT_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **ios-swiftpm (swift test -c release)**: passed ($SHORT_SHA)${META_NOTE}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build unsigned IPA and publish encrypted release
         if: ${{ inputs.publish_release }}
