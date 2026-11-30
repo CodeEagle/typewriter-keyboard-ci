@@ -522,7 +522,7 @@ jobs:
           cd "$RUNNER_TEMP/src"
           if ! gradle --project-dir Android testDebugUnitTest assembleDebug --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
             echo "::error::Android Gradle build/test failed"
-            grep -E "(FAILURE:|e: |FAILED|error:|What went wrong:|> .*Exception)" "$RUNNER_TEMP/gradle.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/gradle.log"
+            tail -n 80 "$RUNNER_TEMP/gradle.log"
             exit 1
           fi
           APK_PATH="Android/app/build/outputs/apk/debug/app-debug.apk"
@@ -636,7 +636,7 @@ jobs:
 
           if ! gradle --project-dir Android assembleDebug -PtwkIncludeX86_64=true --no-daemon > "$RUNNER_TEMP/gradle_emu.log" 2>&1; then
             echo "::error::Android Emulator APK build failed"
-            grep -E "(FAILURE:|e: |FAILED|error:|What went wrong:|> .*Exception)" "$RUNNER_TEMP/gradle_emu.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/gradle_emu.log"
+            tail -n 80 "$RUNNER_TEMP/gradle_emu.log"
             exit 1
           fi
 
