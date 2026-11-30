@@ -23,6 +23,11 @@ on:
         required: true
         default: true
         type: boolean
+      run_ios_visual:
+        description: Boot iOS Simulator, run live visual/functional/memory gate, capture screenshots + MP4, encrypt to Release
+        required: true
+        default: true
+        type: boolean
       run_android:
         description: Run Android Kotlin unit tests and APK build
         required: true
@@ -288,6 +293,152 @@ jobs:
       - name: Cleanup private workspace and build outputs
         if: always()
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
+
+  ios-visual-verify:
+    if: ${{ inputs.run_ios && inputs.run_ios_visual }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check iOS visual capture harness presence
+        id: check_ios_visual
+        run: |
+          if [ -f "$RUNNER_TEMP/src/Scripts/ios_visual_capture.sh" ] && [ -f "$RUNNER_TEMP/src/Scripts/ios_visual_gate.py" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "- **ios-visual-verify**: skipped (Scripts/ios_visual_capture.sh not present on this branch)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Ensure Python Pillow for iOS visual gate
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          python3 -c 'import PIL' >/dev/null 2>&1 || python3 -m pip install --user --break-system-packages --quiet pillow
+
+      - name: Build Rust Core for iOS Simulator if present
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Core/Cargo.toml ]; then
+            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            mkdir -p Core/target/apple
+            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+
+      - name: Build TypewriterKeyboardApp for iOS Simulator
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if command -v xcodegen >/dev/null 2>&1 && [ -f project.yml ]; then
+            xcodegen generate >/dev/null 2>&1 || true
+          fi
+          mkdir -p "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview"
+          if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
+              -scheme TypewriterKeyboardApp \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
+              build > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
+            echo "::error::xcodebuild iphonesimulator failed"
+            grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_sim.log" | head -n 60 || tail -n 40 "$RUNNER_TEMP/xcode_sim.log"
+            exit 1
+          fi
+          APP_PATH="$(find "$RUNNER_TEMP/ios_sim_build" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::Built simulator .app bundle not found"
+            exit 1
+          fi
+          echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          cd "$RUNNER_TEMP/src"
+          bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
+
+      - name: Encrypt iOS visual preview bundle and upload to GitHub Release
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::warning::TWK_RELEASE_PASSPHRASE secret is missing; skipping encrypted preview upload"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/release_out"
+          tar -C "$RUNNER_TEMP/ios_preview" -czf "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz" \
+            -out "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz.enc" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz"
+          (cd "$RUNNER_TEMP/release_out" && shasum -a 256 ios-visual-preview.tar.gz.enc > ios-visual-preview.tar.gz.enc.sha256)
+
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="build-${SHORT_SHA}"
+          fi
+          gh release create "$TAG" --repo "${{ github.repository }}" --prerelease --title "$TAG" --notes "Encrypted CI build for $SHORT_SHA" >/dev/null 2>&1 || true
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz.enc" \
+            "$RUNNER_TEMP/release_out/ios-visual-preview.tar.gz.enc.sha256" \
+            --repo "${{ github.repository }}" --clobber
+          echo "- **ios-visual-verify**: captured screenshots + MP4 + memory report, encrypted to Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce iOS Visual, Functional & Memory Gate
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          REPORT="$RUNNER_TEMP/ios_preview/visual_gate_report.json"
+          if [ ! -f "$REPORT" ]; then
+            echo "::error::visual_gate_report.json missing!"
+            exit 1
+          fi
+          cat "$REPORT"
+          {
+            echo "### iOS Visual, Functional & Memory Gate"
+            echo '```json'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          PASSED="$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("passed") else "false")' "$REPORT")"
+          if [ "$PASSED" != "true" ]; then
+            echo "::error::iOS Visual, Functional & Memory Gate FAILED — see visual_comparison_sheet.png in Release ${{ inputs.release_tag }}"
+            exit 1
+          fi
+
+      - name: Cleanup private workspace and previews
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   android-apk:
     if: ${{ inputs.run_android }}
