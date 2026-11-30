@@ -506,9 +506,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: false
-          script: |
-            cd "$RUNNER_TEMP/src"
-            bash Scripts/android_visual_capture.sh "$RUNNER_TEMP/android_preview"
+          script: cd "$RUNNER_TEMP/src" && bash Scripts/android_visual_capture.sh "$RUNNER_TEMP/android_preview"
 
       - name: Encrypt preview bundle and upload to GitHub Release
         env:
