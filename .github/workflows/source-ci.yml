@@ -1,0 +1,402 @@
+name: Source CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag in private source repo
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional exact 40-char commit SHA to verify
+        required: false
+        default: ""
+        type: string
+      run_rust:
+        description: Run shared Rust Core tests, clippy, and Android NDK cross-compile
+        required: true
+        default: true
+        type: boolean
+      run_ios:
+        description: Run iOS/macOS SwiftPM tests (and unsigned IPA build when publishing)
+        required: true
+        default: true
+        type: boolean
+      run_android:
+        description: Run Android Kotlin unit tests and APK build
+        required: true
+        default: true
+        type: boolean
+      publish_release:
+        description: Encrypt built IPA/APK with AES-256-CBC and publish to GitHub Release
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: Optional Release tag (defaults to build-<short-sha>)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  rust-core:
+    if: ${{ inputs.run_rust }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch"
+              exit 1
+            fi
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check Rust Core presence
+        id: check_rust
+        run: |
+          if [ -f "$RUNNER_TEMP/src/Core/Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "- **rust-core**: skipped (Core/Cargo.toml not present yet)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Install Rust targets
+        if: ${{ steps.check_rust.outputs.exists == 'true' }}
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi >/dev/null 2>&1
+
+      - name: Test and Clippy Rust Core
+        if: ${{ steps.check_rust.outputs.exists == 'true' }}
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/src"
+          export TWK_LEXICON_DIR="$RUNNER_TEMP/src/Shared/Resources/Lexicon"
+          if ! cargo test --release --manifest-path Core/Cargo.toml > "$RUNNER_TEMP/rust_test.log" 2>&1; then
+            echo "::error::cargo test failed"
+            grep -E "^(error|test .* FAILED|thread '.*' panicked|failures:|---- .* stdout ----|note:)" "$RUNNER_TEMP/rust_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/rust_test.log"
+            exit 1
+          fi
+          grep -E "^test result:" "$RUNNER_TEMP/rust_test.log" || true
+          if ! cargo clippy --manifest-path Core/Cargo.toml --all-targets -- -D warnings > "$RUNNER_TEMP/rust_clippy.log" 2>&1; then
+            echo "::error::cargo clippy failed"
+            grep -E "^(error|warning:| --> )" "$RUNNER_TEMP/rust_clippy.log" | head -n 60 || tail -n 30 "$RUNNER_TEMP/rust_clippy.log"
+            exit 1
+          fi
+          echo "- **rust-core (tests + clippy)**: passed ($SHORT_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cross-compile Android NDK shared libraries
+        if: ${{ steps.check_rust.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi26-clang"
+
+          if ! cargo build --release --manifest-path Core/Cargo.toml --features jni --target aarch64-linux-android > "$RUNNER_TEMP/ndk_arm64.log" 2>&1; then
+            echo "::error::Android arm64-v8a cross-compile failed"
+            grep -E "^(error| --> )" "$RUNNER_TEMP/ndk_arm64.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/ndk_arm64.log"
+            exit 1
+          fi
+          if ! cargo build --release --manifest-path Core/Cargo.toml --features jni --target armv7-linux-androideabi > "$RUNNER_TEMP/ndk_arm32.log" 2>&1; then
+            echo "::error::Android armeabi-v7a cross-compile failed"
+            grep -E "^(error| --> )" "$RUNNER_TEMP/ndk_arm32.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/ndk_arm32.log"
+            exit 1
+          fi
+          test -s Core/target/aarch64-linux-android/release/libtypewriter_core.so
+          test -s Core/target/armv7-linux-androideabi/release/libtypewriter_core.so
+          echo "- **rust-core (Android NDK .so)**: arm64-v8a & armeabi-v7a built" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private workspace
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP"/*.log
+
+  ios-swiftpm:
+    if: ${{ inputs.run_ios }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build Rust Core for Apple if present
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Core/Cargo.toml ]; then
+            rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim >/dev/null 2>&1
+            mkdir -p Core/target/apple
+            if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-darwin > "$RUNNER_TEMP/rust_mac.log" 2>&1; then
+              echo "::error::Rust macOS build failed"
+              grep -E "^(error| --> )" "$RUNNER_TEMP/rust_mac.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_mac.log"
+              exit 1
+            fi
+            cp Core/target/aarch64-apple-darwin/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+            if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios > "$RUNNER_TEMP/rust_ios.log" 2>&1; then
+              echo "::error::Rust iOS device build failed"
+              grep -E "^(error| --> )" "$RUNNER_TEMP/rust_ios.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_ios.log"
+              exit 1
+            fi
+            if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1; then
+              echo "::error::Rust iOS sim build failed"
+              grep -E "^(error| --> )" "$RUNNER_TEMP/rust_sim.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_sim.log"
+              exit 1
+            fi
+            echo "- **ios-swiftpm (Rust Apple staticlibs)**: built" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run SwiftPM release tests
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/src"
+          PLUGIN_ARGS=()
+          for p in /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing \
+                   "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing"; do
+            if [ -d "$p" ]; then
+              PLUGIN_ARGS=(-Xswiftc -plugin-path -Xswiftc "$p")
+              break
+            fi
+          done
+          if ! swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
+            echo "::error::swift test failed"
+            grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
+            exit 1
+          fi
+          grep -E "(Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 30 || true
+          echo "- **ios-swiftpm (swift test -c release)**: passed ($SHORT_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build unsigned IPA and publish encrypted release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::error::TWK_RELEASE_PASSPHRASE secret is missing"
+            exit 1
+          fi
+          if [ -f Core/target/aarch64-apple-ios/release/libtypewriter_core.a ]; then
+            cp Core/target/aarch64-apple-ios/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+          if command -v xcodegen >/dev/null 2>&1 && [ -f project.yml ]; then
+            xcodegen generate >/dev/null 2>&1 || true
+          fi
+          mkdir -p "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/ipa_stage/Payload"
+          if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
+              -scheme TypewriterKeyboardApp \
+              -configuration Release \
+              -sdk iphoneos \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_build" \
+              build > "$RUNNER_TEMP/xcode_ios.log" 2>&1; then
+            echo "::error::xcodebuild iphoneos failed"
+            grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_ios.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/xcode_ios.log"
+            exit 1
+          fi
+          APP_PATH="$(find "$RUNNER_TEMP/ios_build" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::Built .app bundle not found"
+            exit 1
+          fi
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa_stage/Payload/"
+          (cd "$RUNNER_TEMP/ipa_stage" && zip -qry "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa" Payload)
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa" \
+            -out "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa.enc" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa"
+          (cd "$RUNNER_TEMP/release_out" && shasum -a 256 typewriter-ios-unsigned.ipa.enc > typewriter-ios-unsigned.ipa.enc.sha256)
+
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="build-${SHORT_SHA}"
+          fi
+          gh release create "$TAG" --repo "${{ github.repository }}" --prerelease --title "$TAG" --notes "Encrypted CI build for $SHORT_SHA" >/dev/null 2>&1 || true
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa.enc" \
+            "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa.enc.sha256" \
+            --repo "${{ github.repository }}" --clobber
+          echo "- **ios-swiftpm (encrypted IPA release)**: published to $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private workspace and build outputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
+
+  android-apk:
+    if: ${{ inputs.run_android }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check Android project presence
+        id: check_android
+        run: |
+          if [ -f "$RUNNER_TEMP/src/Android/settings.gradle.kts" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "- **android-apk**: skipped (Android/settings.gradle.kts not present yet)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Setup JDK 17
+        if: ${{ steps.check_android.outputs.exists == 'true' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.11.1
+        if: ${{ steps.check_android.outputs.exists == 'true' }}
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-disabled: true
+
+      - name: Build Rust Android JNI libraries
+        if: ${{ steps.check_android.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          rustup target add aarch64-linux-android armv7-linux-androideabi >/dev/null 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi26-clang"
+
+          cargo build --release --manifest-path Core/Cargo.toml --features jni --target aarch64-linux-android > "$RUNNER_TEMP/jni_arm64.log" 2>&1
+          cargo build --release --manifest-path Core/Cargo.toml --features jni --target armv7-linux-androideabi > "$RUNNER_TEMP/jni_arm32.log" 2>&1
+
+          mkdir -p Android/app/src/main/jniLibs/arm64-v8a Android/app/src/main/jniLibs/armeabi-v7a
+          cp Core/target/aarch64-linux-android/release/libtypewriter_core.so Android/app/src/main/jniLibs/arm64-v8a/libtypewriter_core.so
+          cp Core/target/armv7-linux-androideabi/release/libtypewriter_core.so Android/app/src/main/jniLibs/armeabi-v7a/libtypewriter_core.so
+          "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/arm64-v8a/libtypewriter_core.so
+          "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/armeabi-v7a/libtypewriter_core.so
+
+      - name: Run Android unit tests and assemble Debug APK
+        if: ${{ steps.check_android.outputs.exists == 'true' }}
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/src"
+          if ! gradle --project-dir Android testDebugUnitTest assembleDebug --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
+            echo "::error::Android Gradle build/test failed"
+            grep -E "(FAILURE:|e: |FAILED|error:|What went wrong:|> .*Exception)" "$RUNNER_TEMP/gradle.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/gradle.log"
+            exit 1
+          fi
+          APK_PATH="Android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          APK_BYTES="$(stat -c%s "$APK_PATH")"
+          echo "- **android-apk (unit tests + debug APK)**: passed ($SHORT_SHA, ${APK_BYTES} bytes)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt APK and publish to Release
+        if: ${{ steps.check_android.outputs.exists == 'true' && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::error::TWK_RELEASE_PASSPHRASE secret is missing"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release_out"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in Android/app/build/outputs/apk/debug/app-debug.apk \
+            -out "$RUNNER_TEMP/release_out/typewriter-android-debug.apk.enc" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          (cd "$RUNNER_TEMP/release_out" && sha256sum typewriter-android-debug.apk.enc > typewriter-android-debug.apk.enc.sha256)
+
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="build-${SHORT_SHA}"
+          fi
+          gh release create "$TAG" --repo "${{ github.repository }}" --prerelease --title "$TAG" --notes "Encrypted CI build for $SHORT_SHA" >/dev/null 2>&1 || true
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/release_out/typewriter-android-debug.apk.enc" \
+            "$RUNNER_TEMP/release_out/typewriter-android-debug.apk.enc.sha256" \
+            --repo "${{ github.repository }}" --clobber
+          echo "- **android-apk (encrypted APK release)**: published to $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private workspace and build outputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
