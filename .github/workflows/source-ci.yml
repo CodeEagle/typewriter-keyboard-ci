@@ -48,6 +48,11 @@ on:
         required: false
         default: ""
         type: string
+      export_ios_baselines:
+        description: Allow missing Reference/ios_baselines and upload generated 4-skin baselines artifact
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -379,9 +384,20 @@ jobs:
 
       - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        env:
+          EXPORT_IOS_BASELINES: ${{ inputs.export_ios_baselines }}
         run: |
           cd "$RUNNER_TEMP/src"
           bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
+
+      - name: Upload iOS skin baselines artifact
+        if: ${{ inputs.export_ios_baselines && steps.check_ios_visual.outputs.exists == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-skin-baselines
+          path: ${{ runner.temp }}/ios_preview/baselines_generated
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Encrypt iOS visual preview bundle and upload to GitHub Release
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
