@@ -536,17 +536,19 @@ jobs:
         env:
           TWK_ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.TWK_ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           cd "$RUNNER_TEMP/src"
           if [ -z "${TWK_ANDROID_DEBUG_KEYSTORE_B64:-}" ]; then
             echo "::error::TWK_ANDROID_DEBUG_KEYSTORE_B64 secret is missing"
             exit 1
           fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$TWK_ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          chmod 600 "$HOME/.android/debug.keystore"
+          KS_PATH="$RUNNER_TEMP/twk-debug.keystore"
+          printf '%s' "$TWK_ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          EXPECTED_SHA256="$(keytool -list -v -keystore "$KS_PATH" -storepass android -alias androiddebugkey | grep -m1 'SHA256:' | sed 's/.*SHA256://; s/[:[:space:]]//g' | tr 'A-F' 'a-f')"
+          test -n "$EXPECTED_SHA256"
 
-          if ! gradle --project-dir Android testDebugUnitTest assembleDebug -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
+          if ! gradle --project-dir Android testDebugUnitTest assembleDebug -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
             echo "::error::Android Gradle build/test failed"
             tail -n 80 "$RUNNER_TEMP/gradle.log"
             exit 1
@@ -554,9 +556,19 @@ jobs:
           APK_PATH="Android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_PATH"
           APK_BYTES="$(stat -c%s "$APK_PATH")"
-          CERT_SHA="$(keytool -printcert -jarfile "$APK_PATH" | grep -m1 'SHA256:' | xargs || true)"
-          echo "APK signing cert: $CERT_SHA"
-          echo "- **android-apk (unit tests + debug APK)**: passed ($SHORT_SHA, v${{ github.run_number }}, ${APK_BYTES} bytes, $CERT_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -x "$APKSIGNER"
+          CERT_INFO="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+          echo "$CERT_INFO"
+          ACTUAL_SHA256="$(printf '%s\n' "$CERT_INFO" | grep -m1 'SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')"
+          echo "APK signing cert SHA-256: $ACTUAL_SHA256 (expected: $EXPECTED_SHA256)"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::APK signing certificate mismatch! actual=$ACTUAL_SHA256 expected=$EXPECTED_SHA256"
+            exit 1
+          fi
+          echo "- **android-apk (unit tests + debug APK)**: passed ($SHORT_SHA, v${{ github.run_number }}, ${APK_BYTES} bytes, sha256:${ACTUAL_SHA256})" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Encrypt APK and publish to Release
         if: ${{ steps.check_android.outputs.exists == 'true' && inputs.publish_release }}
@@ -590,7 +602,7 @@ jobs:
 
       - name: Cleanup private workspace and build outputs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$HOME/.android/debug.keystore"
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/twk-debug.keystore"
 
   android-visual-verify:
     if: ${{ inputs.run_android_visual }}
@@ -640,9 +652,9 @@ jobs:
             echo "::error::TWK_ANDROID_DEBUG_KEYSTORE_B64 secret is missing"
             exit 1
           fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$TWK_ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          chmod 600 "$HOME/.android/debug.keystore"
+          KS_PATH="$RUNNER_TEMP/twk-debug.keystore"
+          printf '%s' "$TWK_ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+          chmod 600 "$KS_PATH"
           rustup target add x86_64-linux-android aarch64-linux-android armv7-linux-androideabi >/dev/null 2>&1
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
@@ -671,7 +683,7 @@ jobs:
           "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/arm64-v8a/libtypewriter_core.so
           "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/armeabi-v7a/libtypewriter_core.so
 
-          if ! gradle --project-dir Android assembleDebug -PtwkIncludeX86_64=true -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle_emu.log" 2>&1; then
+          if ! gradle --project-dir Android assembleDebug -PtwkIncludeX86_64=true -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle_emu.log" 2>&1; then
             echo "::error::Android Emulator APK build failed"
             tail -n 80 "$RUNNER_TEMP/gradle_emu.log"
             exit 1
@@ -750,4 +762,4 @@ jobs:
 
       - name: Cleanup private workspace and previews
         if: always()
-        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/android_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$HOME/.android/debug.keystore"
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/android_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/twk-debug.keystore"
