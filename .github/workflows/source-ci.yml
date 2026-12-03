@@ -28,6 +28,11 @@ on:
         required: true
         default: true
         type: boolean
+      run_ios_ime_parity:
+        description: Boot iOS Simulator on macOS-15 and benchmark Keysmith IME vs Apple System IME (Wubihua/Pinyin26/T9/EN/JA)
+        required: false
+        default: false
+        type: boolean
       run_android:
         description: Run Android Kotlin unit tests and APK build
         required: true
@@ -455,6 +460,80 @@ jobs:
       - name: Cleanup private workspace and previews
         if: always()
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
+
+  ios-ime-parity:
+    if: ${{ inputs.run_ios_ime_parity }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check iOS IME parity harness presence
+        id: check_ime_parity
+        run: |
+          if [ -f "$RUNNER_TEMP/src/Scripts/ios_ime_system_parity.sh" ] && [ -f "$RUNNER_TEMP/src/UITests/IMESystemParityUITests.swift" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "- **ios-ime-parity**: skipped (harness not present on this branch)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build Rust Core for iOS Simulator if present
+        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Core/Cargo.toml ]; then
+            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            mkdir -p Core/target/apple
+            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+
+      - name: Boot iOS Simulator and compare Keysmith vs Apple System IME
+        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
+        run: |
+          cd "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/ime_parity_out"
+          bash Scripts/ios_ime_system_parity.sh "$RUNNER_TEMP/ime_parity_out"
+          if [ -f "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" ]; then
+            cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload IME parity report artifact
+        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ime-parity-report
+          path: |
+            ${{ runner.temp }}/ime_parity_out/ios_ime_parity_report.json
+            ${{ runner.temp }}/ime_parity_out/ios_ime_parity_report.md
+            ${{ runner.temp }}/ime_parity_out/parity_lines.txt
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Cleanup private workspace
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ime_parity_out" "$RUNNER_TEMP"/*.log
 
   android-apk:
     if: ${{ inputs.run_android }}
