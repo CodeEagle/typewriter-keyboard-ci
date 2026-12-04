@@ -274,8 +274,11 @@ jobs:
           if [ -f Core/target/aarch64-apple-ios/release/libtypewriter_core.a ]; then
             cp Core/target/aarch64-apple-ios/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
           fi
-          if command -v xcodegen >/dev/null 2>&1 && [ -f project.yml ]; then
-            xcodegen generate >/dev/null 2>&1 || true
+          if [ -f project.yml ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null 2>&1
+            fi
+            xcodegen generate
           fi
           mkdir -p "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/ipa_stage/Payload"
           if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
@@ -385,8 +388,11 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
-          if command -v xcodegen >/dev/null 2>&1 && [ -f project.yml ]; then
-            xcodegen generate >/dev/null 2>&1 || true
+          if [ -f project.yml ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null 2>&1
+            fi
+            xcodegen generate
           fi
           mkdir -p "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview"
           if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
