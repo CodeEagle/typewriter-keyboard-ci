@@ -237,13 +237,30 @@ jobs:
             SKIP_ARGS=(--skip "testAll32KeysCascadingLinkageZeroBottomOverrunArmHighlightsAndStationarySpaceYokes|testThreeStageCascadingMechanicsNanoBananaPBRSharpTextAndQuickPathComet|testTrue3DKinematicBottomLinkageAndDefaultKeyWearProgression")
             META_NOTE=" [headless-no-metal: 3 GPU pixel tests skipped]"
           fi
-          if ! NSUnbufferedIO=YES swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
+          if ! NSUnbufferedIO=YES SWIFT_BACKTRACE=enable=yes,interactive=no,color=no swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
             echo "::error::swift test failed"
             grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
             echo "--- crash diagnostics (last started test, fatal errors, log tail) ---"
             grep -E "Test Case .* started" "$RUNNER_TEMP/swift_test.log" | tail -n 3 || true
             grep -E -B2 -A6 "(Fatal error|fatalError|Precondition failed|Assertion failed|unexpected signal)" "$RUNNER_TEMP/swift_test.log" | head -n 60 || true
             tail -n 25 "$RUNNER_TEMP/swift_test.log" || true
+            grep -E -A40 "(Crash: |Thread [0-9]+ crashed)" "$RUNNER_TEMP/swift_test.log" | grep -E "^ *[0-9]+ |Crash|crashed| at /" | head -n 40 || true
+            IPS="$(ls -t "$HOME/Library/Logs/DiagnosticReports/"*.ips 2>/dev/null | head -n 1 || true)"
+            if [ -n "$IPS" ]; then
+              echo "--- crashed thread from $(basename "$IPS") ---"
+              python3 - "$IPS" <<'PY' || true
+          import json, sys
+          raw = open(sys.argv[1]).read()
+          body = json.loads(raw[raw.index("\n") + 1:])
+          images = body.get("usedImages", [])
+          print("exception:", body.get("exception"), "termination:", body.get("termination", {}).get("indicator"))
+          for t in body.get("threads", []):
+              if t.get("triggered"):
+                  for f in t.get("frames", [])[:25]:
+                      img = images[f["imageIndex"]].get("name", "?") if f.get("imageIndex", -1) < len(images) else "?"
+                      print(f"  {img}  {f.get('symbol', '?')}  +{f.get('symbolLocation', 0)}  {f.get('sourceFile', '')}:{f.get('sourceLine', '')}")
+          PY
+            fi
             exit 1
           fi
           grep -E "(KoiTrue3DAcceptanceTests|Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 80 || true
