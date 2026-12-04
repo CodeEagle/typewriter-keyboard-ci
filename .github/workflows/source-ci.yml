@@ -69,7 +69,7 @@ env:
 
 jobs:
   rust-core:
-    if: ${{ inputs.run_rust }}
+    if: ${{ github.event_name == 'push' || inputs.run_rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -87,7 +87,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -167,7 +167,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP"/*.log
 
   ios-swiftpm:
-    if: ${{ inputs.run_ios }}
+    if: ${{ github.event_name == 'push' || inputs.run_ios }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -185,7 +185,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -242,7 +242,7 @@ jobs:
             grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
             exit 1
           fi
-          grep -E "(Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 30 || true
+          grep -E "(KoiTrue3DAcceptanceTests|Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 80 || true
           echo "- **ios-swiftpm (swift test -c release)**: passed ($SHORT_SHA)${META_NOTE}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build unsigned IPA and publish encrypted release
@@ -307,7 +307,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   ios-visual-verify:
-    if: ${{ inputs.run_ios && inputs.run_ios_visual }}
+    if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -325,7 +325,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -482,7 +482,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -538,7 +538,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ime_parity_out" "$RUNNER_TEMP"/*.log
 
   android-apk:
-    if: ${{ inputs.run_android }}
+    if: ${{ github.event_name == 'push' || inputs.run_android }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -556,7 +556,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -704,7 +704,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
