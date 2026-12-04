@@ -69,7 +69,7 @@ env:
 
 jobs:
   rust-core:
-    if: ${{ inputs.run_rust == true }}
+    if: ${{ github.event_name == 'push' || inputs.run_rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -167,7 +167,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP"/*.log
 
   ios-swiftpm:
-    if: ${{ inputs.run_ios == true }}
+    if: ${{ github.event_name == 'push' || inputs.run_ios }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -307,7 +307,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   ios-visual-verify:
-    if: ${{ inputs.run_ios == true && inputs.run_ios_visual == true }}
+    if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -464,7 +464,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   ios-ime-parity:
-    if: ${{ github.event_name == 'push' || inputs.run_ios_ime_parity }}
+    if: ${{ inputs.run_ios_ime_parity }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -521,24 +521,6 @@ jobs:
             cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Sync IME parity report to temporary branch
-        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
-        run: |
-          set -euo pipefail
-          SYNC_DIR="$RUNNER_TEMP/parity_sync"
-          rm -rf "$SYNC_DIR"
-          mkdir -p "$SYNC_DIR"
-          cp -f "$RUNNER_TEMP/ime_parity_out/"*.json "$SYNC_DIR/" 2>/dev/null || true
-          cp -f "$RUNNER_TEMP/ime_parity_out/"*.md "$SYNC_DIR/" 2>/dev/null || true
-          cp -f "$RUNNER_TEMP/ime_parity_out/parity_lines.txt" "$SYNC_DIR/" 2>/dev/null || true
-          git -C "$SYNC_DIR" init -q
-          git -C "$SYNC_DIR" config user.name "github-actions"
-          git -C "$SYNC_DIR" config user.email "actions@users.noreply.github.com"
-          git -C "$SYNC_DIR" checkout --orphan _tmp-ime-parity
-          git -C "$SYNC_DIR" add -A
-          git -C "$SYNC_DIR" commit -m "chore: sync ime parity report ($SHORT_SHA) [skip ci]" || true
-          git -C "$SYNC_DIR" push --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:refs/heads/_tmp-ime-parity
-
       - name: Upload IME parity report artifact
         if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
         uses: actions/upload-artifact@v4
@@ -556,7 +538,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ime_parity_out" "$RUNNER_TEMP"/*.log
 
   android-apk:
-    if: ${{ inputs.run_android == true }}
+    if: ${{ github.event_name == 'push' || inputs.run_android }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
