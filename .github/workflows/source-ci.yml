@@ -66,6 +66,8 @@ permissions:
 
 env:
   GIT_TERMINAL_PROMPT: "0"
+  # Exact TypewriterKeyboard commit verified by push runs on claude/** branches (dispatch input wins).
+  PINNED_SOURCE_SHA: "beee89daa1a969c578e14bcf194ec8e1bea50073"
 
 jobs:
   rust-core:
@@ -88,11 +90,11 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
             actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
-            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+            if [ "$actual_sha" != "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
               echo "::error::HEAD SHA mismatch"
               exit 1
             fi
@@ -186,9 +188,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
@@ -347,9 +349,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
@@ -504,9 +506,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
@@ -598,9 +600,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
@@ -746,9 +748,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha || (github.ref_name != 'main' && env.PINNED_SOURCE_SHA || '') }}" >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
