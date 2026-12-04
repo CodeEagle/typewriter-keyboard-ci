@@ -398,13 +398,39 @@ jobs:
           bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
 
       - name: Upload iOS skin baselines artifact
-        if: ${{ inputs.export_ios_baselines && steps.check_ios_visual.outputs.exists == 'true' }}
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: ios-skin-baselines
-          path: ${{ runner.temp }}/ios_preview/baselines_generated
+          path: |
+            ${{ runner.temp }}/ios_preview/baselines_generated
+            ${{ runner.temp }}/ios_preview/skin_pixel_diff_sheet.png
+            ${{ runner.temp }}/ios_preview/visual_comparison_sheet.png
+            ${{ runner.temp }}/ios_preview/visual_gate_report.json
           retention-days: 1
-          if-no-files-found: error
+          if-no-files-found: warn
+
+      - name: Stage baseline bundle to temporary sync ref
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/base_sync"
+          mkdir -p "$STAGE/baselines_generated"
+          cp -f "$RUNNER_TEMP/ios_preview/baselines_generated/"* "$STAGE/baselines_generated/"
+          cp -f "$RUNNER_TEMP/ios_preview/skin_pixel_diff_sheet.png" "$STAGE/" || true
+          cp -f "$RUNNER_TEMP/ios_preview/visual_comparison_sheet.png" "$STAGE/" || true
+          cp -f "$RUNNER_TEMP/ios_preview/visual_gate_report.json" "$STAGE/" || true
+          cd "$STAGE"
+          git init -q
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout -q -b _tmp-baselines
+          git add .
+          git commit -q -m "chore: transient baseline bundle for $SHORT_SHA"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" _tmp-baselines:_tmp-baselines
+          rm -rf "$STAGE"
 
       - name: Encrypt iOS visual preview bundle and upload to GitHub Release
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
