@@ -67,7 +67,7 @@ permissions:
 env:
   GIT_TERMINAL_PROMPT: "0"
   # Exact TypewriterKeyboard commit verified by push runs on claude/** branches (dispatch input wins).
-  PINNED_SOURCE_SHA: "d5cfe8f5d14e0a27b2110176f79becb3f6630d68"
+  PINNED_SOURCE_SHA: "2a87275b2a7a6e971624b3d1ece8955214d6715b"
 
 jobs:
   rust-core:
