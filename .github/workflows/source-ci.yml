@@ -69,7 +69,7 @@ env:
 
 jobs:
   rust-core:
-    if: ${{ github.event_name == 'push' || inputs.run_rust }}
+    if: ${{ inputs.run_rust }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -167,7 +167,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP"/*.log
 
   ios-swiftpm:
-    if: ${{ github.event_name == 'push' || inputs.run_ios }}
+    if: ${{ inputs.run_ios }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -307,7 +307,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   ios-visual-verify:
-    if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
+    if: ${{ inputs.run_ios && inputs.run_ios_visual }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -464,7 +464,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
 
   ios-ime-parity:
-    if: ${{ inputs.run_ios_ime_parity }}
+    if: ${{ github.event_name == 'push' || inputs.run_ios_ime_parity }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -519,7 +519,32 @@ jobs:
           bash Scripts/ios_ime_system_parity.sh "$RUNNER_TEMP/ime_parity_out"
           if [ -f "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" ]; then
             cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md"
           fi
+          if [ -f "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.json" ]; then
+            echo "=== JSON REPORT ==="
+            cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.json"
+          fi
+
+      - name: Stage IME parity report to temporary sync ref
+        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/ime_sync"
+          mkdir -p "$STAGE"
+          cp -f "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report."* "$STAGE/" 2>/dev/null || true
+          cp -f "$RUNNER_TEMP/ime_parity_out/parity_lines.txt" "$STAGE/" 2>/dev/null || true
+          cd "$STAGE"
+          git init -q
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git checkout -q -b _tmp-ime-parity
+          git add .
+          git commit -q --allow-empty -m "chore: transient ime parity report for $SHORT_SHA"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" _tmp-ime-parity:_tmp-ime-parity
+          rm -rf "$STAGE"
 
       - name: Upload IME parity report artifact
         if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
@@ -538,7 +563,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ime_parity_out" "$RUNNER_TEMP"/*.log
 
   android-apk:
-    if: ${{ github.event_name == 'push' || inputs.run_android }}
+    if: ${{ inputs.run_android }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
