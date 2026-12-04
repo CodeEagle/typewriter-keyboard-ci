@@ -237,9 +237,13 @@ jobs:
             SKIP_ARGS=(--skip "testAll32KeysCascadingLinkageZeroBottomOverrunArmHighlightsAndStationarySpaceYokes|testThreeStageCascadingMechanicsNanoBananaPBRSharpTextAndQuickPathComet|testTrue3DKinematicBottomLinkageAndDefaultKeyWearProgression")
             META_NOTE=" [headless-no-metal: 3 GPU pixel tests skipped]"
           fi
-          if ! swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
+          if ! NSUnbufferedIO=YES swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
             echo "::error::swift test failed"
             grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
+            echo "--- crash diagnostics (last started test, fatal errors, log tail) ---"
+            grep -E "Test Case .* started" "$RUNNER_TEMP/swift_test.log" | tail -n 3 || true
+            grep -E -B2 -A6 "(Fatal error|fatalError|Precondition failed|Assertion failed|unexpected signal)" "$RUNNER_TEMP/swift_test.log" | head -n 60 || true
+            tail -n 25 "$RUNNER_TEMP/swift_test.log" || true
             exit 1
           fi
           grep -E "(KoiTrue3DAcceptanceTests|Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 80 || true
