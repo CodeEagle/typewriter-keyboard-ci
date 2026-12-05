@@ -1,0 +1,137 @@
+name: Fish Modeling Perf & 120-Species Release (Public CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag in private CodeEagle/TypewriterKeyboard
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional exact 40-char commit SHA to verify
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: Optional GitHub Release tag (defaults to fish-3d-v2-<short-sha>)
+        required: false
+        default: ""
+        type: string
+      render_scale:
+        description: Render scale multiplier (e.g. 2.0 or 3.0)
+        required: false
+        default: "2.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  fish-modeling-perf-release:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Private Source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch"
+              exit 1
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="fish-3d-v2-${SHORT_SHA}"
+          fi
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Ensure Pillow for Visual Gate
+        run: |
+          python3 -c 'import PIL' >/dev/null 2>&1 || python3 -m pip install --user --break-system-packages --quiet pillow
+
+      - name: Run 3D Fish & Acceptance Tests + 120-Species Benchmark
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Scripts/image_to_3d_static_preflight.py ]; then
+            python3 Scripts/image_to_3d_static_preflight.py --code-only > "$RUNNER_TEMP/preflight.log" 2>&1
+          fi
+          swift test --filter KoiTrue3DAcceptanceTests > "$RUNNER_TEMP/swift_test.log" 2>&1
+          echo "KoiTrue3DAcceptanceTests: passed ($SHORT_SHA)"
+          OUT_DIR="$RUNNER_TEMP/fish_release"
+          mkdir -p "$OUT_DIR"
+          swift run -c release FishCatalogShowcase \
+            --out-dir "$OUT_DIR" \
+            --scale "${{ inputs.render_scale }}" > "$RUNNER_TEMP/fish_showcase.log" 2>&1
+          python3 Scripts/fish_release_gate.py \
+            --out-dir "$OUT_DIR" \
+            --release-tag "$RELEASE_TAG" \
+            --sha "$SHORT_SHA" > "$RUNNER_TEMP/fish_gate.log" 2>&1
+          echo "fish_release_gate: passed ($RELEASE_TAG)"
+
+      - name: Encrypt Bundle & Publish to Public Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::error::TWK_RELEASE_PASSPHRASE secret is missing"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release_out"
+          BUNDLE="fish-3d-release-${SHORT_SHA}.tar.gz"
+          ENC="${BUNDLE}.enc"
+          tar -czf "$RUNNER_TEMP/${BUNDLE}" -C "$RUNNER_TEMP/fish_release" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/${BUNDLE}" \
+            -out "$RUNNER_TEMP/release_out/${ENC}" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/${BUNDLE}"
+          (cd "$RUNNER_TEMP/release_out" && shasum -a 256 "${ENC}" > "${ENC}.sha256")
+
+          gh release create "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --prerelease \
+            --title "Encrypted Fish 3D Release ($RELEASE_TAG)" \
+            --notes "Encrypted 120-species visual & perf release for $SHORT_SHA (decrypt with TWK_RELEASE_PASSPHRASE)." >/dev/null 2>&1 || true
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/release_out/${ENC}" \
+            "$RUNNER_TEMP/release_out/${ENC}.sha256" \
+            --repo "${{ github.repository }}" \
+            --clobber
+          echo "- **fish-modeling-perf-release**: encrypted & published ($RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup Private Source & Keys
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/fish_release" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/id_aquatic_ed25519" "$RUNNER_TEMP/"*.log "$RUNNER_TEMP/"*.tar.gz
