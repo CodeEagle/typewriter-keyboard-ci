@@ -1023,12 +1023,27 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
-          rustup target add aarch64-unknown-linux-ohos >/dev/null 2>&1
-          OHOS_CLANG="$(find "$HOS_SDK_HOME" -maxdepth 6 -type f -name clang | head -n 1)"
+          rustup target add aarch64-unknown-linux-ohos
+          OHOS_CLANG=""
+          if [ -x "${OHOS_NDK_HOME:-}/native/llvm/bin/clang" ]; then
+            OHOS_CLANG="$OHOS_NDK_HOME/native/llvm/bin/clang"
+          else
+            OHOS_CLANG="$(find -L "$HOS_SDK_HOME" -maxdepth 7 \( -type f -o -type l \) -name clang | head -n 1 || true)"
+          fi
+          OHOS_SYSROOT=""
+          if [ -d "${OHOS_NDK_HOME:-}/native/sysroot" ]; then
+            OHOS_SYSROOT="$OHOS_NDK_HOME/native/sysroot"
+          else
+            OHOS_SYSROOT="$(find -L "$HOS_SDK_HOME" -maxdepth 6 -type d -name sysroot | head -n 1 || true)"
+          fi
+          echo "OHOS_CLANG=$OHOS_CLANG"
+          echo "OHOS_SYSROOT=$OHOS_SYSROOT"
+          if [ -z "$OHOS_CLANG" ] || [ ! -x "$OHOS_CLANG" ] || [ -z "$OHOS_SYSROOT" ] || [ ! -d "$OHOS_SYSROOT" ]; then
+            echo "::error::Failed to locate OHOS NDK clang/sysroot under HOS_SDK_HOME=$HOS_SDK_HOME OHOS_NDK_HOME=$OHOS_NDK_HOME"
+            find "$HOS_SDK_HOME" -maxdepth 4 || true
+            exit 1
+          fi
           OHOS_LLVM_BIN="$(dirname "$OHOS_CLANG")"
-          OHOS_SYSROOT="$(find "$HOS_SDK_HOME" -maxdepth 5 -type d -name sysroot | head -n 1)"
-          test -x "$OHOS_CLANG"
-          test -d "$OHOS_SYSROOT"
 
           WRAPPER="$RUNNER_TEMP/ohos_aarch64_clang.sh"
           printf '#!/usr/bin/env bash\nexec "%s" --target=aarch64-linux-ohos --sysroot="%s" -D__MUSL__ "$@"\n' \
