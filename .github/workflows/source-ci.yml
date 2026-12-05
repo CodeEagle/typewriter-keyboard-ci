@@ -45,6 +45,11 @@ on:
         required: true
         default: false
         type: boolean
+      run_harmony:
+        description: Run HarmonyOS Rust OHOS cross-compile, TS unit tests, C++ native integration, headless GLES3 visual gate, and HAP + ohosTest build
+        required: true
+        default: true
+        type: boolean
       publish_release:
         description: Encrypt built IPA/APK with AES-256-CBC and publish to GitHub Release
         required: true
@@ -892,3 +897,223 @@ jobs:
       - name: Cleanup private workspace and previews
         if: always()
         run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/android_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/twk-debug.keystore"
+
+  harmony-hap:
+    if: ${{ github.event_name == 'push' || inputs.run_harmony }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout private source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch"
+              exit 1
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check HarmonyOS project presence
+        id: check_harmony
+        run: |
+          if [ -f "$RUNNER_TEMP/src/HarmonyOS/build-profile.json5" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "- **harmony-hap**: skipped (HarmonyOS/build-profile.json5 not present on this branch)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Setup Node 22 for Pure-TS unit tests
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Gate 2 - HarmonyOS Pure-TS Unit Tests (6 suites)
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          python3 Scripts/sync_gles3_shaders.py --check
+          npx --yes tsx --test HarmonyOS/tests/*.test.ts | tee "$RUNNER_TEMP/harmony_ts_test.log"
+          echo "- **harmony-ts-unit-tests (6 suites)**: passed ($SHORT_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Linux EGL/GLES3/PNG & build dependencies
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            libpng-dev \
+            cmake \
+            ninja-build \
+            python3-pil
+
+      - name: Build Rust Core (Linux host) & run Gate 3 (Native Integration + Headless EGL Visual Gate)
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          cargo build --release --manifest-path Core/Cargo.toml > "$RUNNER_TEMP/rust_host.log" 2>&1
+          cmake -S NativeRender -B NativeRender/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build NativeRender/build -j"$(nproc)"
+          ./NativeRender/build/twk_native_integration_test "$RUNNER_TEMP/src"
+
+          mkdir -p "$RUNNER_TEMP/harmony_preview"
+          LIBGL_ALWAYS_SOFTWARE=1 ./NativeRender/build/twk_headless_gl_snapshot "$RUNNER_TEMP/harmony_preview" "$RUNNER_TEMP/src"
+
+          GATE_EXIT=0
+          python3 Scripts/harmony_visual_gate.py \
+            --mode headless \
+            --ref Reference/typewriter_reference_master.png \
+            --preview-dir "$RUNNER_TEMP/harmony_preview" \
+            --meta "$RUNNER_TEMP/harmony_preview/capture_meta.json" \
+            --out-sheet "$RUNNER_TEMP/harmony_preview/visual_comparison_sheet.png" \
+            --out-report "$RUNNER_TEMP/harmony_preview/visual_gate_report.json" \
+            --ios-baselines-dir Reference/ios_baselines || GATE_EXIT=$?
+
+          REPORT="$RUNNER_TEMP/harmony_preview/visual_gate_report.json"
+          cat "$REPORT"
+          {
+            echo "### HarmonyOS Headless GLES 3.0 Visual Parity Gate"
+            echo '```json'
+            cat "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GATE_EXIT" -ne 0 ]; then
+            echo "::error::HarmonyOS Headless Visual Gate FAILED"
+            exit 1
+          fi
+
+      - name: Setup HarmonyOS Command Line Tools 26.0.0.821
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        id: ohos
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: 26.0.0.821
+          cache: true
+
+      - name: Cross-compile Rust Core for HarmonyOS arm64-v8a
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          rustup target add aarch64-unknown-linux-ohos >/dev/null 2>&1
+          OHOS_CLANG="$(find "$HOS_SDK_HOME" -maxdepth 6 -type f -name clang | head -n 1)"
+          OHOS_LLVM_BIN="$(dirname "$OHOS_CLANG")"
+          OHOS_SYSROOT="$(find "$HOS_SDK_HOME" -maxdepth 5 -type d -name sysroot | head -n 1)"
+          test -x "$OHOS_CLANG"
+          test -d "$OHOS_SYSROOT"
+
+          WRAPPER="$RUNNER_TEMP/ohos_aarch64_clang.sh"
+          printf '#!/usr/bin/env bash\nexec "%s" --target=aarch64-linux-ohos --sysroot="%s" -D__MUSL__ "$@"\n' \
+            "$OHOS_CLANG" "$OHOS_SYSROOT" > "$WRAPPER"
+          chmod +x "$WRAPPER"
+
+          export CC_aarch64_unknown_linux_ohos="$WRAPPER"
+          export AR_aarch64_unknown_linux_ohos="$OHOS_LLVM_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$WRAPPER"
+
+          if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-unknown-linux-ohos > "$RUNNER_TEMP/rust_ohos_arm64.log" 2>&1; then
+            echo "::error::Rust aarch64-unknown-linux-ohos build failed"
+            tail -n 60 "$RUNNER_TEMP/rust_ohos_arm64.log"
+            exit 1
+          fi
+
+          mkdir -p HarmonyOS/entry/src/main/cpp/third_party/arm64-v8a
+          cp Core/target/aarch64-unknown-linux-ohos/release/libtypewriter_core.a \
+            HarmonyOS/entry/src/main/cpp/third_party/arm64-v8a/libtypewriter_core.a
+          test -s HarmonyOS/entry/src/main/cpp/third_party/arm64-v8a/libtypewriter_core.a
+          echo "- **rust-core (HarmonyOS aarch64-unknown-linux-ohos)**: staticlib built" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sync Shared Assets & Assemble HarmonyOS HAP + ohosTest HAP
+        if: ${{ steps.check_harmony.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          python3 Scripts/sync_harmony_rawfile.py
+
+          cd HarmonyOS
+          ohpm install --all
+          if ! hvigorw assembleHap --mode module -p module=entry@default -p product=default -p buildMode=debug --no-daemon > "$RUNNER_TEMP/hvigor_main.log" 2>&1; then
+            echo "::error::HarmonyOS main HAP build failed"
+            tail -n 100 "$RUNNER_TEMP/hvigor_main.log"
+            exit 1
+          fi
+          if ! hvigorw assembleHap --mode module -p module=entry@ohosTest -p product=default -p buildMode=debug --no-daemon > "$RUNNER_TEMP/hvigor_test.log" 2>&1; then
+            echo "::error::HarmonyOS ohosTest HAP build failed"
+            tail -n 100 "$RUNNER_TEMP/hvigor_test.log"
+            exit 1
+          fi
+
+          MAIN_HAP="entry/build/default/outputs/default/entry-default-unsigned.hap"
+          TEST_HAP="entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap"
+          python3 ../Scripts/verify_harmony_hap.py --hap "$MAIN_HAP" --test-hap "$TEST_HAP"
+          HAP_BYTES="$(stat -c%s "$MAIN_HAP")"
+          TEST_BYTES="$(stat -c%s "$TEST_HAP")"
+          echo "- **harmony-hap (entry@default + entry@ohosTest)**: passed ($SHORT_SHA, main=${HAP_BYTES}B, ohosTest=${TEST_BYTES}B)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt HarmonyOS HAP & headless visual bundle to Release
+        if: ${{ steps.check_harmony.outputs.exists == 'true' && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::warning::TWK_RELEASE_PASSPHRASE secret is missing; skipping encrypted release upload"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/release_out"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in HarmonyOS/entry/build/default/outputs/default/entry-default-unsigned.hap \
+            -out "$RUNNER_TEMP/release_out/typewriter-harmony-unsigned.hap.enc" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          tar -C "$RUNNER_TEMP/harmony_preview" -czf "$RUNNER_TEMP/release_out/harmony-headless-preview.tar.gz" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/release_out/harmony-headless-preview.tar.gz" \
+            -out "$RUNNER_TEMP/release_out/harmony-headless-preview.tar.gz.enc" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/release_out/harmony-headless-preview.tar.gz"
+          (cd "$RUNNER_TEMP/release_out" && sha256sum *.enc > harmony-artifacts.sha256)
+
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="build-${SHORT_SHA}"
+          fi
+          gh release create "$TAG" --repo "${{ github.repository }}" --prerelease --title "$TAG" --notes "Encrypted CI build for $SHORT_SHA" >/dev/null 2>&1 || true
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/release_out/typewriter-harmony-unsigned.hap.enc" \
+            "$RUNNER_TEMP/release_out/harmony-headless-preview.tar.gz.enc" \
+            "$RUNNER_TEMP/release_out/harmony-artifacts.sha256" \
+            --repo "${{ github.repository }}" --clobber
+
+      - name: Cleanup HarmonyOS private workspace
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/harmony_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log "$RUNNER_TEMP/ohos_aarch64_clang.sh"
