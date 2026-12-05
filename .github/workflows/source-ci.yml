@@ -463,46 +463,6 @@ jobs:
                   print(f"  mean RGB in diff px: baseline {[round(v/n) for v in ma]} current {[round(v/n) for v in mb]}")
           PY
 
-      - name: Seal iOS render previews for the requesting user (RSA-wrapped)
-        id: seal_ios_preview
-        if: ${{ always() && github.event_name == 'push' && github.ref_name != 'main' && steps.check_ios_visual.outputs.exists == 'true' }}
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          SRC="$RUNNER_TEMP/ios_preview"
-          [ -d "$SRC" ] || { echo "no preview dir"; exit 0; }
-          OUT="$RUNNER_TEMP/sealed_preview"; mkdir -p "$OUT"
-          cat > "$RUNNER_TEMP/review_pub.pem" <<'PEM'
-          -----BEGIN PUBLIC KEY-----
-          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvDvK4wSew0M98EB0EF2x
-          XVOS4XHr+wkeMI7G9qHNCSo83IUBd358zSj9lMT0zs2F0lWtn2ioCZE7BVqpTu1f
-          fIclVYw9sDjYtNnVSJ3IIJ2YTLheXY8Obivsd5bMUEu4qgIeQyWTEeZgKi9CkLU8
-          0kyVAzMcW7O9rBw65h1TRF5nQw56aHD7Br5+EjiBFy7tAGQhbMyuNuJEl022YXOW
-          De9+FCsBdpT+Tyq2xLtryDi9YeL3K7JpFPm2RT54Y+kYtquZRneQeNoEAx6bEGyH
-          CWjZ/cM8MSkbm8pBJWg0jw6eJuaUH6njuPmVgtrZ8wtBssBzjcq4N+6Dw6CVBmRW
-          zeYMbfpxIw7XJdHQwL+pCbz1P3UwxhqbIvTnDTo2JiAjXih89aE7nSS34TpXBMhI
-          BE5yDq7cFeeFy7NDD6mQTyNI0pWFfZBtPjdjj01EN1ix9EX3X9KrRaQCqQepIMqA
-          7MlqujtrwCo6CbDXWtE7QCYHT6+IKDs+usSjw/aBkMltAgMBAAE=
-          -----END PUBLIC KEY-----
-          PEM
-          tar -C "$SRC" -czf "$RUNNER_TEMP/preview.tgz" .
-          ls -la "$RUNNER_TEMP/preview.tgz"
-          openssl rand -out "$RUNNER_TEMP/k.bin" 32
-          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$RUNNER_TEMP/preview.tgz" -out "$OUT/preview.tgz.enc" -pass file:"$RUNNER_TEMP/k.bin"
-          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/review_pub.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/k.bin" -out "$OUT/key.bin.enc" \
-            || openssl rsautl -encrypt -oaep -pubin -inkey "$RUNNER_TEMP/review_pub.pem" -in "$RUNNER_TEMP/k.bin" -out "$OUT/key.bin.enc"
-          rm -f "$RUNNER_TEMP/k.bin" "$RUNNER_TEMP/preview.tgz"
-          echo "sealed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Upload sealed iOS render previews
-        if: ${{ always() && steps.seal_ios_preview.outputs.sealed == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-preview-sealed
-          path: ${{ runner.temp }}/sealed_preview
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Upload iOS skin baselines artifact
         if: ${{ inputs.export_ios_baselines && steps.check_ios_visual.outputs.exists == 'true' }}
         uses: actions/upload-artifact@v4
