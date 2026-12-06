@@ -430,6 +430,18 @@ jobs:
             exit 1
           fi
           echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          # Bundle footprint (sizes only) so asset-weight changes are comparable run to run.
+          {
+            echo "### iOS simulator bundle footprint"
+            echo "| item | KB |"
+            echo "|---|---:|"
+            echo "| app bundle total | $(du -sk "$APP_PATH" | cut -f1) |"
+            for ext in png twkmesh bin twklex; do
+              bytes="$(find "$APP_PATH" -name "*.$ext" -type f -exec stat -f%z {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+              echo "| all \`*.$ext\` | $((bytes / 1024)) |"
+            done
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
