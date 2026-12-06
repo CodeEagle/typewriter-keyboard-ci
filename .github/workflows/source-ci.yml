@@ -448,6 +448,13 @@ jobs:
               | awk '{ p=$2; c="(app root)"; n=split(p, a, "/"); for (i=n-1; i>=2; i--) if (a[i] ~ /\.(appex|framework|bundle)$/) { c=a[i]; break } ; s[c]+=$1; k[c]++ } END { for (c in s) printf "| %s | %d | %d |\n", c, k[c], s[c]/1024 }' \
               | sort -t'|' -k4 -nr
             echo
+            # Install-size breakdown by top-level component (each extension, each framework, the rest of the app).
+            echo "| component | KB |"
+            echo "|---|---:|"
+            for d in "$APP_PATH"/PlugIns/*.appex "$APP_PATH"/Frameworks/*.framework; do
+              [ -d "$d" ] && echo "| $(basename "$d") | $(du -sk "$d" | cut -f1) |"
+            done | sort -t'|' -k3 -nr
+            echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
           # Keyboard extensions are never launched in CI: statically verify they can reach the shared
           # aquatic textures and embed no SwiftPM resource bundle whose Bundle.module accessor would trap.
