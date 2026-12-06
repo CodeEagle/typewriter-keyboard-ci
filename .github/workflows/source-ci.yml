@@ -2,7 +2,7 @@ name: Source CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   workflow_dispatch:
     inputs:
       source_ref:
@@ -93,7 +93,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -138,6 +138,16 @@ jobs:
             exit 1
           fi
           grep -E "^test result:" "$RUNNER_TEMP/rust_test.log" || true
+          # Release wraps integer overflow silently; re-run the input fuzz suite in a debug build so
+          # overflow checks turn such bugs into test failures instead of wrong results on device.
+          if [ -f Core/tests/robustness_fuzz_tests.rs ]; then
+            if ! cargo test --manifest-path Core/Cargo.toml --test robustness_fuzz_tests > "$RUNNER_TEMP/rust_fuzz_debug.log" 2>&1; then
+              echo "::error::robustness fuzz suite failed in debug build"
+              grep -E "^(error|test .* FAILED|thread '.*' panicked|.* panicked for input)" "$RUNNER_TEMP/rust_fuzz_debug.log" | head -n 40 || tail -n 40 "$RUNNER_TEMP/rust_fuzz_debug.log"
+              exit 1
+            fi
+            grep -E "^test result:" "$RUNNER_TEMP/rust_fuzz_debug.log" || true
+          fi
           if ! cargo clippy --manifest-path Core/Cargo.toml --all-targets -- -D warnings > "$RUNNER_TEMP/rust_clippy.log" 2>&1; then
             echo "::error::cargo clippy failed"
             grep -E "^(error|warning:| --> )" "$RUNNER_TEMP/rust_clippy.log" | head -n 60 || tail -n 30 "$RUNNER_TEMP/rust_clippy.log"
@@ -198,7 +208,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -348,7 +358,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -420,6 +430,57 @@ jobs:
             exit 1
           fi
           echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          # Bundle footprint (sizes only) so asset-weight changes are comparable run to run.
+          {
+            echo "### iOS simulator bundle footprint"
+            echo "App commit: \`${SHORT_SHA:-unknown}\`"
+            echo
+            if [ -d Packages/Aquatic3DAssets ]; then
+              echo "Aquatic3DAssets submodule: \`$(git -C Packages/Aquatic3DAssets rev-parse --short=8 HEAD 2>/dev/null || echo unknown)\`"
+              echo
+            fi
+            echo "| item | KB |"
+            echo "|---|---:|"
+            echo "| app bundle total | $(du -sk "$APP_PATH" | cut -f1) |"
+            for ext in png twkmesh bin twklex; do
+              bytes="$(find "$APP_PATH" -name "*.$ext" -type f -exec stat -f%z {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+              echo "| all \`*.$ext\` | $((bytes / 1024)) |"
+            done
+            echo
+            # Where the PNG weight sits: per nested bundle (.appex / .framework / .bundle), file count and KB.
+            echo "| png container | files | KB |"
+            echo "|---|---:|---:|"
+            (cd "$APP_PATH" && find . -name "*.png" -type f -exec stat -f '%z %N' {} + 2>/dev/null) \
+              | awk '{ p=$2; c="(app root)"; n=split(p, a, "/"); for (i=n-1; i>=2; i--) if (a[i] ~ /\.(appex|framework|bundle)$/) { c=a[i]; break } ; s[c]+=$1; k[c]++ } END { for (c in s) printf "| %s | %d | %d |\n", c, k[c], s[c]/1024 }' \
+              | sort -t'|' -k4 -nr
+            echo
+            # Install-size breakdown by top-level component (each extension, each framework, the rest of the app).
+            echo "| component | KB |"
+            echo "|---|---:|"
+            for d in "$APP_PATH"/PlugIns/*.appex "$APP_PATH"/Frameworks/*.framework; do
+              [ -d "$d" ] && echo "| $(basename "$d") | $(du -sk "$d" | cut -f1) |"
+            done | sort -t'|' -k3 -nr
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Keyboard extensions are never launched in CI: statically verify they can reach the shared
+          # aquatic textures and embed no SwiftPM resource bundle whose Bundle.module accessor would trap.
+          if [ -f Scripts/ios_bundle_layout_check.sh ]; then
+            set +e
+            bash Scripts/ios_bundle_layout_check.sh "$APP_PATH" > "$RUNNER_TEMP/ios_bundle_layout.txt" 2>&1
+            LAYOUT_RC=$?
+            set -e
+            cat "$RUNNER_TEMP/ios_bundle_layout.txt"
+            {
+              echo "### iOS bundle layout check (keyboard extensions)"
+              echo '```'
+              tail -n 40 "$RUNNER_TEMP/ios_bundle_layout.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$LAYOUT_RC" -ne 0 ]; then
+              echo "::error::iOS bundle layout check failed"
+              exit 1
+            fi
+          fi
 
       - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
@@ -472,6 +533,32 @@ jobs:
           cat "$REPORT"
           {
             echo "### iOS Visual, Functional & Memory Gate"
+            # Compact phys_footprint table (MB) so runs can be compared at a glance.
+            python3 - "$REPORT" <<'PY'
+          import json, sys
+          rep = json.load(open(sys.argv[1]))
+          mem = {}
+          for check in rep.get("checks", []):
+              value = check.get("value")
+              if isinstance(value, dict):
+                  for k, v in value.items():
+                      if (k.startswith("mem_") or k == "mem_mb") and isinstance(v, (int, float)):
+                          mem[f"{check.get('name')}.{k}" if k == "mem_mb" else k] = v
+          if mem:
+              print("| metric | MB |")
+              print("|---|---:|")
+              for k, v in mem.items():
+                  print(f"| `{k}` | {v:.1f} |")
+              print()
+          # Key-legend atlas sizing / rasterisation cost (present once the app reports it).
+          atlas = next((c for c in rep.get("checks", []) if c.get("name") == "legend_atlas_tight_footprint"), None)
+          if atlas and isinstance(atlas.get("value"), dict):
+              print("| legend atlas | value |")
+              print("|---|---:|")
+              for k, v in atlas["value"].items():
+                  print(f"| `{k}` | {v} |")
+              print()
+          PY
             echo '```json'
             cat "$REPORT"
             echo '```'
@@ -506,7 +593,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -575,7 +662,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -730,7 +817,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
@@ -897,7 +984,7 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
             git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
