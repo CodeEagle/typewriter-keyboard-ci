@@ -520,6 +520,14 @@ jobs:
               for k, v in mem.items():
                   print(f"| `{k}` | {v:.1f} |")
               print()
+          # Key-legend atlas sizing / rasterisation cost (present once the app reports it).
+          atlas = next((c for c in rep.get("checks", []) if c.get("name") == "legend_atlas_tight_footprint"), None)
+          if atlas and isinstance(atlas.get("value"), dict):
+              print("| legend atlas | value |")
+              print("|---|---:|")
+              for k, v in atlas["value"].items():
+                  print(f"| `{k}` | {v} |")
+              print()
           PY
             echo '```json'
             cat "$REPORT"
