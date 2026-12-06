@@ -1,0 +1,150 @@
+name: Pond Visual Release (Public CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag in private CodeEagle/TypewriterKeyboard
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional exact 40-char commit SHA to verify
+        required: false
+        default: ""
+        type: string
+      biome:
+        description: Pond biome rawValue to capture (e.g. abyss_twilight, lotus_courtyard, coral_reef)
+        required: true
+        default: abyss_twilight
+        type: string
+      release_tag:
+        description: Optional GitHub Release tag (defaults to pond-<biome>-<short-sha>)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  pond-visual-release:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout Private Source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch"
+              exit 1
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="pond-${{ inputs.biome }}-${SHORT_SHA}"
+          fi
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Ensure Pillow for Three-View Stitcher
+        run: |
+          python3 -c 'import PIL' >/dev/null 2>&1 || python3 -m pip install --user --break-system-packages --quiet pillow
+
+      - name: Run Image-to-3D Visual Gate & Build Simulator App
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/pond_preview"
+          if [ -f Scripts/image_to_3d_visual_gate.py ]; then
+            python3 Scripts/image_to_3d_visual_gate.py \
+              --out-dir "$RUNNER_TEMP/pond_preview" > "$RUNNER_TEMP/visual_gate.log" 2>&1
+          fi
+          if [ -f Core/Cargo.toml ]; then
+            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            mkdir -p Core/target/apple
+            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+          if command -v xcodegen >/dev/null 2>&1 && [ -f project.yml ]; then
+            xcodegen generate >/dev/null 2>&1 || true
+          fi
+          xcodebuild -project TypewriterKeyboard.xcodeproj \
+            -scheme TypewriterKeyboardApp \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
+            build > "$RUNNER_TEMP/xcode_sim.log" 2>&1
+          APP_PATH="$(find "$RUNNER_TEMP/ios_sim_build" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          test -n "$APP_PATH"
+          bash Scripts/ios_pond_sanctuary_capture.sh "$RUNNER_TEMP/pond_preview" "$APP_PATH" "${{ inputs.biome }}" > "$RUNNER_TEMP/pond_capture.log" 2>&1
+          echo "Pond sanctuary capture completed (${{ inputs.biome }} @ $SHORT_SHA)"
+
+      - name: Encrypt Preview Bundle & Publish to Public Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::error::TWK_RELEASE_PASSPHRASE secret is missing"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release_out"
+          BUNDLE="pond-${{ inputs.biome }}-${SHORT_SHA}.tar.gz"
+          ENC="${BUNDLE}.enc"
+          tar -czf "$RUNNER_TEMP/${BUNDLE}" -C "$RUNNER_TEMP/pond_preview" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/${BUNDLE}" \
+            -out "$RUNNER_TEMP/release_out/${ENC}" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/${BUNDLE}"
+          (cd "$RUNNER_TEMP/release_out" && shasum -a 256 "${ENC}" > "${ENC}.sha256")
+
+          gh release create "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --prerelease \
+            --title "Encrypted Pond Visual Preview ($RELEASE_TAG)" \
+            --notes "Encrypted pond visual preview for ${{ inputs.biome }} ($SHORT_SHA)." >/dev/null 2>&1 || true
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/release_out/${ENC}" \
+            "$RUNNER_TEMP/release_out/${ENC}.sha256" \
+            --repo "${{ github.repository }}" \
+            --clobber
+          echo "- **pond-visual-release**: encrypted & published ($RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup Private Source & Keys
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/pond_preview" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/id_aquatic_ed25519" "$RUNNER_TEMP/"*.log "$RUNNER_TEMP/"*.tar.gz

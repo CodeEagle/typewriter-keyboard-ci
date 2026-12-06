@@ -1,0 +1,103 @@
+name: Image-to-3D SOP Visual Acceptance Gate (Public CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag in private CodeEagle/TypewriterKeyboard
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional exact 40-char commit SHA to verify
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  image-to-3d-visual-gate:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Private Source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --depth=1 --branch "${{ inputs.source_ref || 'main' }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch"
+              exit 1
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Run 7-Biome SOP + 28-Specimen NB2 Visual Acceptance Suite
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          OUT_DIR="$RUNNER_TEMP/image_to_3d_gate"
+          mkdir -p "$OUT_DIR"
+          python3 Scripts/image_to_3d_visual_gate.py \
+            --out-dir "$OUT_DIR" > "$RUNNER_TEMP/image_to_3d_gate.log" 2>&1
+          echo "image_to_3d_visual_gate: passed ($SHORT_SHA)"
+
+      - name: Encrypt Visual Acceptance Bundle
+        if: always()
+        env:
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ] || [ ! -d "$RUNNER_TEMP/image_to_3d_gate" ]; then
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/artifact_enc"
+          BUNDLE="image-to-3d-visual-gate-${SHORT_SHA:-unknown}.tar.gz"
+          ENC="${BUNDLE}.enc"
+          tar -czf "$RUNNER_TEMP/${BUNDLE}" -C "$RUNNER_TEMP/image_to_3d_gate" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$RUNNER_TEMP/${BUNDLE}" \
+            -out "$RUNNER_TEMP/artifact_enc/${ENC}" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$RUNNER_TEMP/${BUNDLE}"
+          (cd "$RUNNER_TEMP/artifact_enc" && shasum -a 256 "${ENC}" > "${ENC}.sha256")
+
+      - name: Upload Encrypted Visual Acceptance Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-to-3d-visual-acceptance-enc
+          path: ${{ runner.temp }}/artifact_enc/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Cleanup Private Source & Keys
+        if: always()
+        run: |
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/image_to_3d_gate" "$RUNNER_TEMP/artifact_enc" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/id_aquatic_ed25519" "$RUNNER_TEMP/"*.log "$RUNNER_TEMP/"*.tar.gz
