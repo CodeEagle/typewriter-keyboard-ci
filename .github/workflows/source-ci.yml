@@ -138,6 +138,16 @@ jobs:
             exit 1
           fi
           grep -E "^test result:" "$RUNNER_TEMP/rust_test.log" || true
+          # Release wraps integer overflow silently; re-run the input fuzz suite in a debug build so
+          # overflow checks turn such bugs into test failures instead of wrong results on device.
+          if [ -f Core/tests/robustness_fuzz_tests.rs ]; then
+            if ! cargo test --manifest-path Core/Cargo.toml --test robustness_fuzz_tests > "$RUNNER_TEMP/rust_fuzz_debug.log" 2>&1; then
+              echo "::error::robustness fuzz suite failed in debug build"
+              grep -E "^(error|test .* FAILED|thread '.*' panicked|.* panicked for input)" "$RUNNER_TEMP/rust_fuzz_debug.log" | head -n 40 || tail -n 40 "$RUNNER_TEMP/rust_fuzz_debug.log"
+              exit 1
+            fi
+            grep -E "^test result:" "$RUNNER_TEMP/rust_fuzz_debug.log" || true
+          fi
           if ! cargo clippy --manifest-path Core/Cargo.toml --all-targets -- -D warnings > "$RUNNER_TEMP/rust_clippy.log" 2>&1; then
             echo "::error::cargo clippy failed"
             grep -E "^(error|warning:| --> )" "$RUNNER_TEMP/rust_clippy.log" | head -n 60 || tail -n 30 "$RUNNER_TEMP/rust_clippy.log"
