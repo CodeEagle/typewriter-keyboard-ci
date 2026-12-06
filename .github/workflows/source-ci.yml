@@ -441,6 +441,13 @@ jobs:
               echo "| all \`*.$ext\` | $((bytes / 1024)) |"
             done
             echo
+            # Where the PNG weight sits: per nested bundle (.appex / .framework / .bundle), file count and KB.
+            echo "| png container | files | KB |"
+            echo "|---|---:|---:|"
+            (cd "$APP_PATH" && find . -name "*.png" -type f -exec stat -f '%z %N' {} + 2>/dev/null) \
+              | awk '{ p=$2; c="(app root)"; n=split(p, a, "/"); for (i=n-1; i>=2; i--) if (a[i] ~ /\.(appex|framework|bundle)$/) { c=a[i]; break } ; s[c]+=$1; k[c]++ } END { for (c in s) printf "| %s | %d | %d |\n", c, k[c], s[c]/1024 }' \
+              | sort -t'|' -k4 -nr
+            echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
