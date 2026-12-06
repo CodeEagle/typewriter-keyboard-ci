@@ -481,6 +481,24 @@ jobs:
           cat "$REPORT"
           {
             echo "### iOS Visual, Functional & Memory Gate"
+            # Compact phys_footprint table (MB) so runs can be compared at a glance.
+            python3 - "$REPORT" <<'PY'
+          import json, sys
+          rep = json.load(open(sys.argv[1]))
+          mem = {}
+          for check in rep.get("checks", []):
+              value = check.get("value")
+              if isinstance(value, dict):
+                  for k, v in value.items():
+                      if (k.startswith("mem_") or k == "mem_mb") and isinstance(v, (int, float)):
+                          mem[f"{check.get('name')}.{k}" if k == "mem_mb" else k] = v
+          if mem:
+              print("| metric | MB |")
+              print("|---|---:|")
+              for k, v in mem.items():
+                  print(f"| `{k}` | {v:.1f} |")
+              print()
+          PY
             echo '```json'
             cat "$REPORT"
             echo '```'
