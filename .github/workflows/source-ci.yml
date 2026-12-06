@@ -433,6 +433,10 @@ jobs:
           # Bundle footprint (sizes only) so asset-weight changes are comparable run to run.
           {
             echo "### iOS simulator bundle footprint"
+            if [ -d Packages/Aquatic3DAssets ]; then
+              echo "Aquatic3DAssets submodule: \`$(git -C Packages/Aquatic3DAssets rev-parse --short=8 HEAD 2>/dev/null || echo unknown)\`"
+              echo
+            fi
             echo "| item | KB |"
             echo "|---|---:|"
             echo "| app bundle total | $(du -sk "$APP_PATH" | cut -f1) |"
