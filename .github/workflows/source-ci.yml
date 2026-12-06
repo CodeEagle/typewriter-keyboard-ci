@@ -449,6 +449,25 @@ jobs:
               | sort -t'|' -k4 -nr
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          # Keyboard extensions are never launched in CI: statically verify they can reach the shared
+          # aquatic textures and embed no SwiftPM resource bundle whose Bundle.module accessor would trap.
+          if [ -f Scripts/ios_bundle_layout_check.sh ]; then
+            set +e
+            bash Scripts/ios_bundle_layout_check.sh "$APP_PATH" > "$RUNNER_TEMP/ios_bundle_layout.txt" 2>&1
+            LAYOUT_RC=$?
+            set -e
+            cat "$RUNNER_TEMP/ios_bundle_layout.txt"
+            {
+              echo "### iOS bundle layout check (keyboard extensions)"
+              echo '```'
+              tail -n 40 "$RUNNER_TEMP/ios_bundle_layout.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$LAYOUT_RC" -ne 0 ]; then
+              echo "::error::iOS bundle layout check failed"
+              exit 1
+            fi
+          fi
 
       - name: Boot iOS Simulator, run live verification, capture screenshots + MP4
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
