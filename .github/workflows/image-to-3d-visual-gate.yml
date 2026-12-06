@@ -65,39 +65,11 @@ jobs:
           OUT_DIR="$RUNNER_TEMP/image_to_3d_gate"
           mkdir -p "$OUT_DIR"
           python3 Scripts/image_to_3d_visual_gate.py \
-            --out-dir "$OUT_DIR" > "$RUNNER_TEMP/image_to_3d_gate.log" 2>&1
+            --out-dir "$OUT_DIR" \
+            --markdown-summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/image_to_3d_gate.log" 2>&1
           echo "image_to_3d_visual_gate: passed ($SHORT_SHA)"
-
-      - name: Encrypt Visual Acceptance Bundle
-        if: always()
-        env:
-          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ] || [ ! -d "$RUNNER_TEMP/image_to_3d_gate" ]; then
-            exit 0
-          fi
-          mkdir -p "$RUNNER_TEMP/artifact_enc"
-          BUNDLE="image-to-3d-visual-gate-${SHORT_SHA:-unknown}.tar.gz"
-          ENC="${BUNDLE}.enc"
-          tar -czf "$RUNNER_TEMP/${BUNDLE}" -C "$RUNNER_TEMP/image_to_3d_gate" .
-          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
-            -in "$RUNNER_TEMP/${BUNDLE}" \
-            -out "$RUNNER_TEMP/artifact_enc/${ENC}" \
-            -pass env:TWK_RELEASE_PASSPHRASE
-          rm -f "$RUNNER_TEMP/${BUNDLE}"
-          (cd "$RUNNER_TEMP/artifact_enc" && shasum -a 256 "${ENC}" > "${ENC}.sha256")
-
-      - name: Upload Encrypted Visual Acceptance Artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: image-to-3d-visual-acceptance-enc
-          path: ${{ runner.temp }}/artifact_enc/
-          if-no-files-found: ignore
-          retention-days: 14
 
       - name: Cleanup Private Source & Keys
         if: always()
         run: |
-          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/image_to_3d_gate" "$RUNNER_TEMP/artifact_enc" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/id_aquatic_ed25519" "$RUNNER_TEMP/"*.log "$RUNNER_TEMP/"*.tar.gz
+          rm -rf -- "$RUNNER_TEMP/src" "$RUNNER_TEMP/image_to_3d_gate" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/id_aquatic_ed25519" "$RUNNER_TEMP/"*.log "$RUNNER_TEMP/"*.tar.gz

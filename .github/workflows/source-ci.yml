@@ -429,15 +429,6 @@ jobs:
           cd "$RUNNER_TEMP/src"
           bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
 
-      - name: Upload iOS skin baselines artifact
-        if: ${{ inputs.export_ios_baselines && steps.check_ios_visual.outputs.exists == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-skin-baselines
-          path: ${{ runner.temp }}/ios_preview/baselines_generated
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Encrypt iOS visual preview bundle and upload to GitHub Release
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
         env:
@@ -559,18 +550,6 @@ jobs:
           if [ -f "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" ]; then
             cat "$RUNNER_TEMP/ime_parity_out/ios_ime_parity_report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Upload IME parity report artifact
-        if: ${{ steps.check_ime_parity.outputs.exists == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-ime-parity-report
-          path: |
-            ${{ runner.temp }}/ime_parity_out/ios_ime_parity_report.json
-            ${{ runner.temp }}/ime_parity_out/ios_ime_parity_report.md
-            ${{ runner.temp }}/ime_parity_out/parity_lines.txt
-          retention-days: 7
-          if-no-files-found: warn
 
       - name: Cleanup private workspace
         if: always()
