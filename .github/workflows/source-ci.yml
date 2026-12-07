@@ -425,7 +425,8 @@ jobs:
               CODE_SIGN_IDENTITY="" \
               CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
               build > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
-            echo "::error::xcodebuild iphonesimulator failed"
+            echo "::error::xcodebuild iphonesimulator failed (source $SHORT_SHA)"
+            echo "- **ios-visual-verify**: simulator build failed at source \`$SHORT_SHA\` (compiler errors are in the job log)" >> "$GITHUB_STEP_SUMMARY"
             grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_sim.log" | head -n 60 || tail -n 40 "$RUNNER_TEMP/xcode_sim.log"
             exit 1
           fi
