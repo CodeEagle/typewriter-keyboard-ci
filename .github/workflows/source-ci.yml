@@ -272,6 +272,11 @@ jobs:
             exit 1
           fi
           grep -E "(KoiTrue3DAcceptanceTests|Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 80 || true
+          # Benchmark lines printed by tests (`[bench] ...`) go to the log and the job summary for before/after numbers.
+          if grep -E "^\[bench\]" "$RUNNER_TEMP/swift_test.log" > "$RUNNER_TEMP/swift_bench.log"; then
+            cat "$RUNNER_TEMP/swift_bench.log"
+            { echo "<details><summary>ios-swiftpm benchmarks</summary>"; echo; sed 's/^/    /' "$RUNNER_TEMP/swift_bench.log"; echo; echo "</details>"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "- **ios-swiftpm (swift test -c release)**: passed ($SHORT_SHA)${META_NOTE}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build unsigned IPA and publish encrypted release
