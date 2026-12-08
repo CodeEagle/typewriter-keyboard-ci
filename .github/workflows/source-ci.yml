@@ -390,7 +390,254 @@ jobs:
           mkdir -p "$ASC_DIR"
           printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$ASC_KEY_PATH"
           chmod 600 "$ASC_KEY_PATH"
-          trap 'rm -f "$ASC_KEY_PATH"' EXIT
+          export ASC_KEY_PATH
+
+          sed 's/^          //' > "$RUNNER_TEMP/asc_dev_cert_hygiene.py" <<'PY'
+          #!/usr/bin/env python3
+          """App Store Connect ephemeral API Development certificate hygiene for CI runners."""
+          
+          import base64
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+          
+          
+          API_BASE = "https://api.appstoreconnect.apple.com"
+          DEV_CERT_TYPES = {"DEVELOPMENT", "IOS_DEVELOPMENT"}
+          
+          
+          def b64url(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+          
+          
+          def der_to_raw_rs(der: bytes) -> bytes:
+              """Convert an ASN.1 DER ECDSA signature to raw 64-byte (r || s) P-256 format."""
+              idx = 0
+              if idx >= len(der) or der[idx] != 0x30:
+                  raise ValueError("Expected DER SEQUENCE")
+              idx += 1
+              seq_len = der[idx]
+              idx += 1
+              if seq_len & 0x80:
+                  n_len = seq_len & 0x7F
+                  idx += n_len
+          
+              def read_int(pos: int):
+                  if pos >= len(der) or der[pos] != 0x02:
+                      raise ValueError("Expected DER INTEGER")
+                  pos += 1
+                  ilen = der[pos]
+                  pos += 1
+                  if ilen & 0x80:
+                      n = ilen & 0x7F
+                      ilen = int.from_bytes(der[pos : pos + n], "big")
+                      pos += n
+                  val = int.from_bytes(der[pos : pos + ilen], "big")
+                  return val.to_bytes(32, "big"), pos + ilen
+          
+              r_bytes, idx = read_int(idx)
+              s_bytes, idx = read_int(idx)
+              return r_bytes + s_bytes
+          
+          
+          def build_asc_jwt(key_id: str, issuer_id: str, key_path: str) -> str:
+              now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+              header = {"alg": "ES256", "kid": key_id, "typ": "JWT"}
+              payload = {
+                  "iss": issuer_id,
+                  "iat": now - 30,
+                  "exp": now + 600,
+                  "aud": "appstoreconnect-v1",
+              }
+              signing_input = (
+                  b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+                  + "."
+                  + b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+              ).encode("ascii")
+              der_sig = subprocess.check_output(
+                  ["openssl", "dgst", "-sha256", "-sign", key_path],
+                  input=signing_input,
+              )
+              raw_sig = der_to_raw_rs(der_sig)
+              return signing_input.decode("ascii") + "." + b64url(raw_sig)
+          
+          
+          def parse_iso_dt(raw: str):
+              if not raw:
+                  return None
+              s = raw.strip()
+              if s.endswith("Z"):
+                  s = s[:-1] + "+00:00"
+              s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
+              s = re.sub(r"\.\d+(?=[+-])", "", s)
+              try:
+                  dt = datetime.datetime.fromisoformat(s)
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=datetime.timezone.utc)
+                  return dt.astimezone(datetime.timezone.utc)
+              except ValueError:
+                  return None
+          
+          
+          def is_ephemeral_api_dev_cert(item: dict) -> bool:
+              attrs = item.get("attributes") or {}
+              ctype = str(attrs.get("certificateType") or "").upper()
+              if ctype not in DEV_CERT_TYPES:
+                  return False
+              label = f"{attrs.get('name', '')} {attrs.get('displayName', '')}".lower()
+              return "created via api" in label
+          
+          
+          def asc_request(method: str, url: str, token: str):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      body = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(body) if body else {})
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  raise RuntimeError(f"ASC API {method} {url} failed HTTP {exc.code}: {err_body}") from exc
+          
+          
+          def list_dev_certs(token: str) -> list:
+              items = []
+              url = f"{API_BASE}/v1/certificates?filter[certificateType]=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
+              while url:
+                  _, payload = asc_request("GET", url, token)
+                  items.extend(payload.get("data") or [])
+                  url = (payload.get("links") or {}).get("next") or ""
+              return items
+          
+          
+          def revoke_cert(cert_id: str, token: str) -> None:
+              url = f"{API_BASE}/v1/certificates/{cert_id}"
+              try:
+                  status, _ = asc_request("DELETE", url, token)
+                  print(f"Revoked ephemeral cert {cert_id} (HTTP {status})")
+              except RuntimeError as exc:
+                  if "HTTP 404" in str(exc):
+                      print(f"Ephemeral cert {cert_id} already absent (HTTP 404)")
+                  else:
+                      raise
+          
+          
+          def print_inventory(tag: str, items: list) -> None:
+              print(f"[ASC Dev Certs {tag}] total={len(items)}")
+              for it in items:
+                  attrs = it.get("attributes") or {}
+                  print(
+                      f"  - id={it.get('id')} type={attrs.get('certificateType')} "
+                      f"displayName={attrs.get('displayName')!r} name={attrs.get('name')!r} "
+                      f"exp={attrs.get('expirationDate')} eph={is_ephemeral_api_dev_cert(it)}"
+                  )
+          
+          
+          def cmd_prune(before_file: str, token: str) -> None:
+              items = list_dev_certs(token)
+              print_inventory("before_prune", items)
+          
+              now = datetime.datetime.now(datetime.timezone.utc)
+              stale_cutoff = now + datetime.timedelta(days=365) - datetime.timedelta(minutes=15)
+          
+              eph = [it for it in items if is_ephemeral_api_dev_cert(it)]
+              eph.sort(key=lambda it: (parse_iso_dt((it.get("attributes") or {}).get("expirationDate") or "") or now))
+          
+              to_revoke = []
+              to_revoke_ids = set()
+              for it in eph:
+                  exp_dt = parse_iso_dt((it.get("attributes") or {}).get("expirationDate") or "")
+                  if exp_dt is not None and exp_dt <= stale_cutoff:
+                      to_revoke.append(it)
+                      to_revoke_ids.add(it.get("id"))
+          
+              remaining_count = len(items) - len(to_revoke)
+              for it in eph:
+                  if remaining_count < 2:
+                      break
+                  cid = it.get("id")
+                  if cid not in to_revoke_ids:
+                      to_revoke.append(it)
+                      to_revoke_ids.add(cid)
+                      remaining_count -= 1
+          
+              for it in to_revoke:
+                  revoke_cert(str(it.get("id")), token)
+          
+              remaining = [it for it in items if it.get("id") not in to_revoke_ids]
+              print_inventory("after_prune", remaining)
+              with open(before_file, "w", encoding="utf-8") as f:
+                  for it in remaining:
+                      cid = it.get("id")
+                      if cid:
+                          f.write(f"{cid}\n")
+          
+          
+          def cmd_cleanup(before_file: str, token: str) -> None:
+              if not os.path.exists(before_file):
+                  print(f"No {before_file} present; skipping ephemeral cert cleanup.")
+                  return
+              with open(before_file, "r", encoding="utf-8") as f:
+                  before_ids = {ln.strip() for ln in f if ln.strip()}
+          
+              items = list_dev_certs(token)
+              removed = 0
+              for it in items:
+                  cid = str(it.get("id") or "")
+                  if cid and cid not in before_ids and is_ephemeral_api_dev_cert(it):
+                      revoke_cert(cid, token)
+                      removed += 1
+              print(f"[ASC Dev Certs cleanup] revoked_new_ephemeral={removed}")
+          
+          
+          def main() -> int:
+              if len(sys.argv) != 3 or sys.argv[1] not in ("prune", "cleanup"):
+                  print(f"Usage: {sys.argv[0]} <prune|cleanup> <before_ids_file>", file=sys.stderr)
+                  return 2
+          
+              cmd, before_file = sys.argv[1], sys.argv[2]
+              key_id = os.environ.get("ASC_KEY_ID", "").strip()
+              issuer_id = os.environ.get("ASC_ISSUER_ID", "").strip()
+              key_path = os.environ.get("ASC_KEY_PATH", "").strip()
+              if not key_id or not issuer_id or not key_path or not os.path.exists(key_path):
+                  print("ASC credentials incomplete; skipping ASC cert hygiene.", file=sys.stderr)
+                  return 0 if cmd == "cleanup" else 1
+          
+              try:
+                  token = build_asc_jwt(key_id, issuer_id, key_path)
+                  if cmd == "prune":
+                      cmd_prune(before_file, token)
+                  else:
+                      cmd_cleanup(before_file, token)
+                  return 0
+              except Exception as exc:
+                  if cmd == "cleanup":
+                      print(f"::warning::ASC ephemeral cert cleanup skipped: {exc}")
+                      return 0
+                  print(f"::error::ASC ephemeral cert prune failed: {exc}", file=sys.stderr)
+                  return 1
+          
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          cleanup_tf_signing() {
+            python3 "$RUNNER_TEMP/asc_dev_cert_hygiene.py" cleanup "$RUNNER_TEMP/asc_dev_certs_before.txt" || true
+            rm -f "$ASC_KEY_PATH" "$RUNNER_TEMP/asc_dev_cert_hygiene.py" "$RUNNER_TEMP/asc_dev_certs_before.txt"
+          }
+          trap cleanup_tf_signing EXIT
+          python3 "$RUNNER_TEMP/asc_dev_cert_hygiene.py" prune "$RUNNER_TEMP/asc_dev_certs_before.txt"
 
           rm -rf "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip"
           mkdir -p "$RUNNER_TEMP/tf_export"
