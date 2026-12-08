@@ -93,9 +93,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
             actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
             if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
@@ -110,6 +110,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Check Rust Core presence
         id: check_rust
@@ -208,9 +209,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
@@ -220,6 +221,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Build Rust Core for Apple if present
         run: |
@@ -309,6 +311,7 @@ jobs:
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
               CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_build" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
               build > "$RUNNER_TEMP/xcode_ios.log" 2>&1; then
             echo "::error::xcodebuild iphoneos failed"
             grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_ios.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/xcode_ios.log"
@@ -337,7 +340,7 @@ jobs:
             "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa.enc" \
             "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa.enc.sha256" \
             --repo "${{ github.repository }}" --clobber
-          echo "- **ios-swiftpm (encrypted IPA release)**: published to $TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **ios-swiftpm (encrypted IPA release)**: published to $TAG (Build $BUILD_NUMBER)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private workspace and build outputs
         if: always()
@@ -363,9 +366,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
@@ -375,6 +378,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Check iOS visual capture harness presence
         id: check_ios_visual
@@ -424,6 +428,7 @@ jobs:
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
               CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
               build > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
             echo "::error::xcodebuild iphonesimulator failed (source $SHORT_SHA)"
             echo "- **ios-visual-verify**: simulator build failed at source \`$SHORT_SHA\` (compiler errors are in the job log)" >> "$GITHUB_STEP_SUMMARY"
@@ -599,9 +604,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
@@ -611,6 +616,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Check iOS IME parity harness presence
         id: check_ime_parity
@@ -668,9 +674,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
@@ -680,6 +686,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Check Android project presence
         id: check_android
@@ -747,7 +754,7 @@ jobs:
           EXPECTED_SHA256="$(keytool -list -v -keystore "$KS_PATH" -storepass android -alias androiddebugkey | grep -m1 'SHA256:' | sed 's/.*SHA256://; s/[:[:space:]]//g' | tr 'A-F' 'a-f')"
           test -n "$EXPECTED_SHA256"
 
-          if ! gradle --project-dir Android testDebugUnitTest assembleDebug -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
+          if ! gradle --project-dir Android testDebugUnitTest assembleDebug -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode="$BUILD_NUMBER" --no-daemon > "$RUNNER_TEMP/gradle.log" 2>&1; then
             echo "::error::Android Gradle build/test failed"
             tail -n 80 "$RUNNER_TEMP/gradle.log"
             exit 1
@@ -823,9 +830,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
@@ -835,6 +842,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -889,7 +897,7 @@ jobs:
           "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/arm64-v8a/libtypewriter_core.so
           "$NDK_BIN/llvm-strip" --strip-unneeded Android/app/src/main/jniLibs/armeabi-v7a/libtypewriter_core.so
 
-          if ! gradle --project-dir Android assembleDebug -PtwkIncludeX86_64=true -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode=${{ github.run_number }} --no-daemon > "$RUNNER_TEMP/gradle_emu.log" 2>&1; then
+          if ! gradle --project-dir Android assembleDebug -PtwkIncludeX86_64=true -PtwkDebugKeystorePath="$KS_PATH" -PtwkVersionCode="$BUILD_NUMBER" --no-daemon > "$RUNNER_TEMP/gradle_emu.log" 2>&1; then
             echo "::error::Android Emulator APK build failed"
             tail -n 80 "$RUNNER_TEMP/gradle_emu.log"
             exit 1
@@ -990,9 +998,9 @@ jobs:
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          git clone --depth=1 --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref || (github.ref_name == 'main' && 'main' || github.ref_name) }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
           if [ -n "${{ inputs.source_sha }}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --depth=1 origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
             git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
             actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
             if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
@@ -1007,6 +1015,7 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: Check HarmonyOS project presence
         id: check_harmony
