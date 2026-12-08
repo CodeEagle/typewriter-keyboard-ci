@@ -353,6 +353,8 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          TWK_IOS_DEV_CERT_P12_B64: ${{ secrets.TWK_IOS_DEV_CERT_P12_B64 }}
+          TWK_IOS_DEV_CERT_PASSWORD: ${{ secrets.TWK_IOS_DEV_CERT_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
@@ -384,6 +386,64 @@ jobs:
             ln -sf /usr/bin/rsync "$RUNNER_TEMP/twk-bin-shim/rsync"
           fi
           export PATH="$RUNNER_TEMP/twk-bin-shim:$PATH"
+
+          ORIG_KEYCHAINS=()
+          ORIG_DEFAULT_KEYCHAIN=""
+          CI_KEYCHAIN_PATH=""
+          export TWK_PROTECTED_CERT_SERIAL=""
+          export TWK_REUSABLE_CERT_MODE="0"
+
+          if [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; then
+            while IFS= read -r kc_line; do
+              kc_clean="$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+              if [ -n "$kc_clean" ]; then
+                ORIG_KEYCHAINS+=("$kc_clean")
+              fi
+            done < <(security list-keychains -d user)
+            ORIG_DEFAULT_KEYCHAIN="$(security default-keychain -d user | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//' || true)"
+
+            CI_P12_PATH="$RUNNER_TEMP/twk-ios-dev.p12"
+            printf '%s' "$TWK_IOS_DEV_CERT_P12_B64" | base64 --decode > "$CI_P12_PATH"
+            chmod 600 "$CI_P12_PATH"
+
+            RAW_SERIAL="$(/usr/bin/openssl pkcs12 -in "$CI_P12_PATH" -passin env:TWK_IOS_DEV_CERT_PASSWORD -clcerts -nokeys \
+              | /usr/bin/openssl x509 -noout -serial \
+              | sed -E 's/^serial=//' | tr '[:lower:]' '[:upper:]' | sed -E 's/^0+//')"
+            if [ -z "$RAW_SERIAL" ]; then
+              RAW_SERIAL="0"
+            fi
+            export TWK_PROTECTED_CERT_SERIAL="$RAW_SERIAL"
+            export TWK_REUSABLE_CERT_MODE="1"
+
+            CI_KEYCHAIN_PATH="$RUNNER_TEMP/twk-ci-signing.keychain-db"
+            CI_KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
+            security delete-keychain "$CI_KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            security create-keychain -p "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$CI_KEYCHAIN_PATH"
+            security unlock-keychain -p "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH"
+            security import "$CI_P12_PATH" -P "$TWK_IOS_DEV_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$CI_KEYCHAIN_PATH"
+            rm -f "$CI_P12_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH" >/dev/null
+            security list-keychains -d user -s "$CI_KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
+            security default-keychain -d user -s "$CI_KEYCHAIN_PATH"
+
+            VALID_ID_OUT="$(security find-identity -v -p codesigning "$CI_KEYCHAIN_PATH" || true)"
+            if ! printf '%s\n' "$VALID_ID_OUT" | grep -qE '[0-9A-F]{40}'; then
+              curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$RUNNER_TEMP/AppleWWDRCAG3.cer"
+              security import "$RUNNER_TEMP/AppleWWDRCAG3.cer" -k "$CI_KEYCHAIN_PATH" -A >/dev/null
+              rm -f "$RUNNER_TEMP/AppleWWDRCAG3.cer"
+              VALID_ID_OUT="$(security find-identity -v -p codesigning "$CI_KEYCHAIN_PATH" || true)"
+            fi
+            if ! printf '%s\n' "$VALID_ID_OUT" | grep -qE '[0-9A-F]{40}'; then
+              echo "::error::Reusable iOS signing identity did not validate in temporary keychain"
+              printf '%s\n' "$VALID_ID_OUT"
+              exit 1
+            fi
+            LOADED_ID_SUMMARY="$(printf '%s\n' "$VALID_ID_OUT" | grep -E '[0-9A-F]{40}' | head -n 1 | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]*//')"
+            echo "Loaded persistent reusable iOS signing identity: ${LOADED_ID_SUMMARY} (serial=${TWK_PROTECTED_CERT_SERIAL})"
+          else
+            echo "::warning::TWK_IOS_DEV_CERT_P12_B64 / TWK_IOS_DEV_CERT_PASSWORD not configured; falling back to ephemeral ASC API cert mode."
+          fi
 
           ASC_DIR="$HOME/.appstoreconnect/private_keys"
           ASC_KEY_PATH="$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8"
@@ -484,10 +544,27 @@ jobs:
                   return None
           
           
+          def normalize_serial(raw: str) -> str:
+              cleaned = re.sub(r"[^0-9A-Za-z]", "", str(raw or "")).upper()
+              if not cleaned:
+                  return ""
+              return cleaned.lstrip("0") or "0"
+
+
+          PROTECTED_SERIALS = {
+              normalize_serial(part)
+              for part in os.environ.get("TWK_PROTECTED_CERT_SERIAL", "").split(",")
+              if normalize_serial(part)
+          }
+
+
           def is_ephemeral_api_dev_cert(item: dict) -> bool:
               attrs = item.get("attributes") or {}
               ctype = str(attrs.get("certificateType") or "").upper()
               if ctype not in DEV_CERT_TYPES:
+                  return False
+              serial = normalize_serial(attrs.get("serialNumber") or "")
+              if serial and serial in PROTECTED_SERIALS:
                   return False
               label = f"{attrs.get('name', '')} {attrs.get('displayName', '')}".lower()
               return "created via api" in label
@@ -539,6 +616,7 @@ jobs:
                   attrs = it.get("attributes") or {}
                   print(
                       f"  - id={it.get('id')} type={attrs.get('certificateType')} "
+                      f"serial={normalize_serial(attrs.get('serialNumber') or '')} "
                       f"displayName={attrs.get('displayName')!r} name={attrs.get('name')!r} "
                       f"exp={attrs.get('expirationDate')} eph={is_ephemeral_api_dev_cert(it)}"
                   )
@@ -599,6 +677,11 @@ jobs:
                       revoke_cert(cid, token)
                       removed += 1
               print(f"[ASC Dev Certs cleanup] revoked_new_ephemeral={removed}")
+              if os.environ.get("TWK_REUSABLE_CERT_MODE") == "1":
+                  if removed == 0:
+                      print("[ASC Dev Certs cleanup] reusable_cert_verified=true (0 new certificates created)")
+                  else:
+                      print(f"::warning::Xcode unexpectedly created and hygiene revoked {removed} ephemeral dev cert(s) despite reusable .p12")
           
           
           def main() -> int:
@@ -634,7 +717,16 @@ jobs:
           PY
           cleanup_tf_signing() {
             python3 "$RUNNER_TEMP/asc_dev_cert_hygiene.py" cleanup "$RUNNER_TEMP/asc_dev_certs_before.txt" || true
-            rm -f "$ASC_KEY_PATH" "$RUNNER_TEMP/asc_dev_cert_hygiene.py" "$RUNNER_TEMP/asc_dev_certs_before.txt"
+            if [ -n "${CI_KEYCHAIN_PATH:-}" ] && [ -f "$CI_KEYCHAIN_PATH" ]; then
+              security delete-keychain "$CI_KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            fi
+            if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "${ORIG_DEFAULT_KEYCHAIN:-}" ]; then
+              security default-keychain -d user -s "$ORIG_DEFAULT_KEYCHAIN" >/dev/null 2>&1 || true
+            fi
+            rm -f "$ASC_KEY_PATH" "$RUNNER_TEMP/asc_dev_cert_hygiene.py" "$RUNNER_TEMP/asc_dev_certs_before.txt" "$RUNNER_TEMP/twk-ios-dev.p12" "$RUNNER_TEMP/AppleWWDRCAG3.cer"
           }
           trap cleanup_tf_signing EXIT
           python3 "$RUNNER_TEMP/asc_dev_cert_hygiene.py" prune "$RUNNER_TEMP/asc_dev_certs_before.txt"
@@ -725,7 +817,9 @@ jobs:
 
       - name: Cleanup private workspace and build outputs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/twk-bin-shim" "$RUNNER_TEMP"/*.log "$HOME/.appstoreconnect/private_keys"
+        run: |
+          security delete-keychain "$RUNNER_TEMP/twk-ci-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/twk-bin-shim" "$RUNNER_TEMP/twk-ios-dev.p12" "$RUNNER_TEMP/AppleWWDRCAG3.cer" "$RUNNER_TEMP"/*.log "$HOME/.appstoreconnect/private_keys"
 
   ios-visual-verify:
     if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
