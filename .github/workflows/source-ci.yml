@@ -392,7 +392,7 @@ jobs:
           chmod 600 "$ASC_KEY_PATH"
           export ASC_KEY_PATH
 
-          sed 's/^          //' > "$RUNNER_TEMP/asc_dev_cert_hygiene.py" <<'PY'
+          cat > "$RUNNER_TEMP/asc_dev_cert_hygiene.py" <<'PY'
           #!/usr/bin/env python3
           """App Store Connect ephemeral API Development certificate hygiene for CI runners."""
           
