@@ -65,6 +65,11 @@ on:
         required: false
         default: false
         type: boolean
+      upload_testflight:
+        description: Archive with Xcode Cloud Signing and upload iOS build to TestFlight
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -342,9 +347,138 @@ jobs:
             --repo "${{ github.repository }}" --clobber
           echo "- **ios-swiftpm (encrypted IPA release)**: published to $TAG (Build $BUILD_NUMBER)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Archive and upload iOS build to TestFlight
+        if: ${{ (github.event_name == 'push' && github.ref_name == 'main') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
+            echo "ASC API Key secrets not configured; skipping TestFlight upload."
+            echo "- **ios-testflight**: skipped (ASC secrets not configured)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          cd "$RUNNER_TEMP/src"
+          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+          if [ -f Core/target/aarch64-apple-ios/release/libtypewriter_core.a ]; then
+            mkdir -p Core/target/apple
+            cp Core/target/aarch64-apple-ios/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+          if [ -f project.yml ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null 2>&1
+            fi
+            xcodegen generate
+          fi
+
+          mkdir -p "$RUNNER_TEMP/twk-bin-shim"
+          if [ -x /usr/bin/rsync ]; then
+            ln -sf /usr/bin/rsync "$RUNNER_TEMP/twk-bin-shim/rsync"
+          fi
+          export PATH="$RUNNER_TEMP/twk-bin-shim:$PATH"
+
+          ASC_DIR="$HOME/.appstoreconnect/private_keys"
+          ASC_KEY_PATH="$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$ASC_DIR"
+          printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$ASC_KEY_PATH"
+          chmod 600 "$ASC_KEY_PATH"
+          trap 'rm -f "$ASC_KEY_PATH"' EXIT
+
+          rm -rf "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip"
+          mkdir -p "$RUNNER_TEMP/tf_export"
+
+          if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
+              -scheme TypewriterKeyboardApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" \
+              DEVELOPMENT_TEAM=L5W9FHSX92 \
+              CODE_SIGN_STYLE=Automatic \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+              archive > "$RUNNER_TEMP/xcode_tf_archive.log" 2>&1; then
+            echo "::error::xcodebuild archive for TestFlight failed"
+            grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_tf_archive.log" | head -n 60 || tail -n 40 "$RUNNER_TEMP/xcode_tf_archive.log"
+            exit 1
+          fi
+
+          sed 's/^          //' > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>destination</key><string>export</string>
+            <key>method</key><string>app-store-connect</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>L5W9FHSX92</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+
+          if ! xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/tf_export" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/xcode_tf_export.log" 2>&1; then
+            echo "::error::xcodebuild -exportArchive for TestFlight failed"
+            grep -E "(error:|EXPORT FAILED)" "$RUNNER_TEMP/xcode_tf_export.log" | head -n 60 || tail -n 40 "$RUNNER_TEMP/xcode_tf_export.log"
+            exit 1
+          fi
+
+          TF_IPA="$(find "$RUNNER_TEMP/tf_export" -maxdepth 2 -name '*.ipa' | head -n 1)"
+          if [ -z "$TF_IPA" ] || [ ! -f "$TF_IPA" ]; then
+            echo "::error::Exported TestFlight IPA not found"
+            exit 1
+          fi
+
+          unzip -q "$TF_IPA" -d "$RUNNER_TEMP/tf_unzip"
+          TF_APP="$(find "$RUNNER_TEMP/tf_unzip/Payload" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TF_APP/Info.plist")"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$TF_APP/Info.plist")"
+          rm -rf "$RUNNER_TEMP/tf_unzip"
+          echo "Prepared TestFlight IPA: v${SHORT_VER} (Build ${BUNDLE_VER})"
+
+          set +e
+          xcrun altool --upload-app \
+            --type ios \
+            -f "$TF_IPA" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" > "$RUNNER_TEMP/altool_tf.log" 2>&1
+          ALTOOL_RC=$?
+          set -e
+          cat "$RUNNER_TEMP/altool_tf.log"
+
+          if [ "$ALTOOL_RC" -ne 0 ]; then
+            if grep -qiE "redundant binary upload|bundle version must be higher|already been used" "$RUNNER_TEMP/altool_tf.log"; then
+              echo "::warning::TestFlight already has Build ${BUNDLE_VER} for v${SHORT_VER}; skipping duplicate upload"
+              echo "- **ios-testflight**: skipped duplicate v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::altool TestFlight upload failed (exit $ALTOOL_RC)"
+            exit "$ALTOOL_RC"
+          fi
+          echo "- **ios-testflight**: uploaded v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`) -> TestFlight (Internal Testers)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Cleanup private workspace and build outputs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP"/*.log
+        run: rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/twk-bin-shim" "$RUNNER_TEMP"/*.log "$HOME/.appstoreconnect/private_keys"
 
   ios-visual-verify:
     if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
