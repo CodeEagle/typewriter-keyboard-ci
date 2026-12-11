@@ -1,0 +1,368 @@
+name: iOS TestFlight Release (Cloud Archive & Auto Upload)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ios-testflight.yml"
+      - "testflight-target.json"
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch or tag in private CodeEagle/TypewriterKeyboard"
+        required: true
+        default: "main"
+        type: string
+      source_sha:
+        description: "Optional exact 40-char commit SHA in CodeEagle/TypewriterKeyboard"
+        required: false
+        default: ""
+        type: string
+      build_number:
+        description: "Optional explicit CFBundleVersion integer (leave empty to auto-resolve >= git commit count)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twk-ios-testflight
+  cancel-in-progress: false
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  ios-testflight:
+    name: Cloud Archive All 11 Targets & Upload to TestFlight
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Public CI Repo
+        uses: actions/checkout@v4
+        with:
+          path: ci-repo
+
+      - name: Select Latest Stable Xcode
+        run: |
+          set -euo pipefail
+          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Checkout Private Source & Resolve Version/Build Number
+        id: src
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.source_ref }}
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::Missing TWK_SOURCE_SSH_KEY secret"
+            exit 1
+          fi
+
+          TARGET_REF="${INPUT_REF:-}"
+          TARGET_SHA="${INPUT_SHA:-}"
+          TARGET_BUILD="${INPUT_BUILD:-}"
+          if [ "${EVENT_NAME:-}" != "workflow_dispatch" ] && [ -f "ci-repo/testflight-target.json" ]; then
+            TARGET_REF="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("source_ref") or "main")')"
+            TARGET_SHA="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("source_sha") or "")')"
+            TARGET_BUILD="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("build_number") or "")')"
+          fi
+          TARGET_REF="${TARGET_REF:-main}"
+
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          git clone --filter=blob:none --no-tags --branch "$TARGET_REF" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "$TARGET_SHA" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "$TARGET_SHA" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "$TARGET_SHA" >/dev/null 2>&1
+          fi
+          ACTUAL_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+          if [ -n "$TARGET_SHA" ] && [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::HEAD SHA mismatch: expected $TARGET_SHA, got $ACTUAL_SHA"
+            exit 1
+          fi
+          SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
+          COMMIT_COUNT="$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)"
+          PROJ_VER="$(python3 -c 'import re,sys; m=re.search(r"CURRENT_PROJECT_VERSION:\s*\"?([0-9]+)\"?", open(sys.argv[1]).read()); print(m.group(1) if m else "0")' "$RUNNER_TEMP/src/project.yml")"
+
+          if [ -n "$TARGET_BUILD" ]; then
+            RESOLVED_BUILD="$TARGET_BUILD"
+          else
+            RESOLVED_BUILD="$(( PROJ_VER > COMMIT_COUNT ? PROJ_VER : COMMIT_COUNT ))"
+          fi
+
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "ACTUAL_SHA=$ACTUAL_SHA" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$RESOLVED_BUILD" >> "$GITHUB_ENV"
+          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (commits=${COMMIT_COUNT}, project_ver=${PROJ_VER}, build=${RESOLVED_BUILD})"
+
+      - name: Run Static Preflight & Shader Parity Gates
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Scripts/image_to_3d_stencil.py ]; then
+            python3 Scripts/image_to_3d_stencil.py --self-test
+          fi
+          if [ -f Scripts/image_to_3d_static_preflight.py ]; then
+            python3 Scripts/image_to_3d_static_preflight.py --code-only
+          fi
+          python3 Scripts/sync_gles3_shaders.py --check
+
+      - name: Import Apple Signing Certificates & ASC API Key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          IOS_BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          TWK_IOS_DEV_CERT_P12_B64: ${{ secrets.TWK_IOS_DEV_CERT_P12_B64 }}
+          TWK_IOS_DEV_CERT_PASSWORD: ${{ secrets.TWK_IOS_DEV_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
+            echo "::error::Missing ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY_BASE64 secrets"
+            exit 1
+          fi
+
+          if { [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; } || [ -n "${IOS_BUILD_CERTIFICATE_BASE64:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
+            ORIG_KEYCHAINS=()
+            while IFS= read -r kc_line; do
+              kc_clean="$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+              if [ -n "$kc_clean" ]; then
+                ORIG_KEYCHAINS+=("$kc_clean")
+              fi
+            done < <(security list-keychains -d user)
+
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            if [ -n "${IOS_BUILD_CERTIFICATE_BASE64:-}" ]; then
+              DIST_P12="$RUNNER_TEMP/apple-dist.p12"
+              printf '%s' "$IOS_BUILD_CERTIFICATE_BASE64" | base64 --decode > "$DIST_P12"
+              chmod 600 "$DIST_P12"
+              security import "$DIST_P12" -P "${IOS_P12_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+              rm -f "$DIST_P12"
+            fi
+
+            if [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; then
+              DEV_P12="$RUNNER_TEMP/apple-dev.p12"
+              printf '%s' "$TWK_IOS_DEV_CERT_P12_B64" | base64 --decode > "$DEV_P12"
+              chmod 600 "$DEV_P12"
+              security import "$DEV_P12" -P "$TWK_IOS_DEV_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+              rm -f "$DEV_P12"
+            fi
+
+            curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$RUNNER_TEMP/AppleWWDRCAG3.cer" || true
+            if [ -s "$RUNNER_TEMP/AppleWWDRCAG3.cer" ]; then
+              security import "$RUNNER_TEMP/AppleWWDRCAG3.cer" -k "$KEYCHAIN_PATH" -A >/dev/null || true
+              rm -f "$RUNNER_TEMP/AppleWWDRCAG3.cer"
+            fi
+
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
+            security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+            ID_OUT="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true)"
+            printf '%s\n' "$ID_OUT"
+            if ! printf '%s\n' "$ID_OUT" | grep -qE '[0-9A-F]{40}'; then
+              echo "::error::Signing identity failed to validate in app-signing.keychain-db"
+              exit 1
+            fi
+          fi
+
+          ASC_DIR="$HOME/.appstoreconnect/private_keys"
+          P8_PATH="$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$ASC_DIR"
+          printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$P8_PATH"
+          chmod 600 "$P8_PATH"
+          echo "P8_PATH=$P8_PATH" >> "$GITHUB_ENV"
+          echo "API_PRIVATE_KEYS_DIR=$ASC_DIR" >> "$GITHUB_ENV"
+
+      - name: Generate Xcode Project, Archive & Export Signed IPA (11 Targets)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+
+          mkdir -p "$RUNNER_TEMP/twk-bin-shim"
+          if [ -x /usr/bin/rsync ]; then
+            ln -sf /usr/bin/rsync "$RUNNER_TEMP/twk-bin-shim/rsync"
+          fi
+          export PATH="$RUNNER_TEMP/twk-bin-shim:$PATH"
+
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen >/dev/null 2>&1
+          fi
+          xcodegen generate
+
+          ARCHIVE_PATH="$RUNNER_TEMP/TypewriterKeyboard.xcarchive"
+          EXPORT_DIR="$RUNNER_TEMP/tf_export"
+          rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
+          mkdir -p "$EXPORT_DIR"
+
+          if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
+              -scheme TypewriterKeyboardApp \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -archivePath "$ARCHIVE_PATH" \
+              CODE_SIGN_STYLE=Automatic \
+              DEVELOPMENT_TEAM=L5W9FHSX92 \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$P8_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+              archive > "$RUNNER_TEMP/xcode_archive.log" 2>&1; then
+            echo "::error::xcodebuild archive failed"
+            grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_archive.log" | head -n 80 || tail -n 60 "$RUNNER_TEMP/xcode_archive.log"
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>destination</key><string>export</string>
+            <key>method</key><string>app-store-connect</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>L5W9FHSX92</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          sed -i '' 's/^          //' "$RUNNER_TEMP/ExportOptions.plist"
+
+          if ! xcodebuild -exportArchive \
+              -archivePath "$ARCHIVE_PATH" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$EXPORT_DIR" \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$P8_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/xcode_export.log" 2>&1; then
+            echo "::error::xcodebuild -exportArchive failed"
+            grep -E "(error:|EXPORT FAILED)" "$RUNNER_TEMP/xcode_export.log" | head -n 80 || tail -n 60 "$RUNNER_TEMP/xcode_export.log"
+            exit 1
+          fi
+
+          IPA_FILE="$(find "$EXPORT_DIR" -maxdepth 2 -name '*.ipa' | head -n 1)"
+          if [ -z "$IPA_FILE" ] || [ ! -f "$IPA_FILE" ]; then
+            echo "::error::Exported .ipa not found in $EXPORT_DIR"
+            exit 1
+          fi
+          echo "IPA_FILE=$IPA_FILE" >> "$GITHUB_ENV"
+
+          UNPACK_DIR="$RUNNER_TEMP/ipa_verify"
+          rm -rf "$UNPACK_DIR"
+          unzip -q "$IPA_FILE" -d "$UNPACK_DIR"
+          APP_BUNDLE="$(find "$UNPACK_DIR/Payload" -maxdepth 1 -name '*.app' -type d | head -n 1)"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+          python3 - "$APP_BUNDLE" "$BUILD_NUMBER" <<'PY'
+          import glob, os, plistlib, sys
+          app = sys.argv[1]
+          expected_build = sys.argv[2]
+          bundles = (
+              [app]
+              + sorted(glob.glob(os.path.join(app, "Frameworks", "*.framework")))
+              + sorted(glob.glob(os.path.join(app, "PlugIns", "*.appex")))
+          )
+          print(f"Verifying {len(bundles)} signed bundles inside exported IPA:")
+          assert len(bundles) == 11, f"Expected 11 bundles (App + TypewriterKit + 9 extensions), got {len(bundles)}"
+          short_versions = set()
+          for b in bundles:
+              info = plistlib.load(open(os.path.join(b, "Info.plist"), "rb"))
+              bid = info.get("CFBundleIdentifier")
+              sv = info.get("CFBundleShortVersionString")
+              bv = info.get("CFBundleVersion")
+              print(f"  - {os.path.basename(b):44s} id={bid} v={sv} build={bv}")
+              short_versions.add(sv)
+              assert bv == expected_build, f"CFBundleVersion mismatch in {b}: {bv} != {expected_build}"
+          assert len(short_versions) == 1, f"Inconsistent CFBundleShortVersionString across targets: {short_versions}"
+          PY
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Info.plist")"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Info.plist")"
+          rm -rf "$UNPACK_DIR"
+          echo "SHORT_VER=$SHORT_VER" >> "$GITHUB_ENV"
+          echo "BUNDLE_VER=$BUNDLE_VER" >> "$GITHUB_ENV"
+          echo "Verified IPA: KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, 11/11 targets aligned)"
+
+      - name: Upload Signed IPA to App Store Connect TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          echo "Uploading $IPA_FILE (v${SHORT_VER} Build ${BUNDLE_VER}) to App Store Connect TestFlight..."
+          set +e
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" > "$RUNNER_TEMP/altool_upload.log" 2>&1
+          ALTOOL_RC=$?
+          set -e
+          cat "$RUNNER_TEMP/altool_upload.log"
+          if [ "$ALTOOL_RC" -ne 0 ]; then
+            if grep -qiE "redundant binary upload|bundle version must be higher|already been used" "$RUNNER_TEMP/altool_upload.log"; then
+              echo "::warning::TestFlight already has v${SHORT_VER} (Build ${BUNDLE_VER}); skipping duplicate upload"
+              exit 0
+            fi
+            echo "::error::xcrun altool upload failed with exit code $ALTOOL_RC"
+            exit "$ALTOOL_RC"
+          fi
+          echo "- **ios-testflight**: uploaded KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, \`${SHORT_SHA}\`) -> App Store Connect TestFlight" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sync $6.99 USD Global Buyout Pricing via asc CLI
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if ! command -v asc >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install asc >/dev/null 2>&1 || true
+          fi
+          if command -v asc >/dev/null 2>&1; then
+            ASC_BYPASS_KEYCHAIN=1 ASC_PRIVATE_KEY_PATH="$P8_PATH" asc app-setup pricing set --app 6841386928 --price 6.99 --base-territory USA || true
+          fi
+
+      - name: Cleanup Keychain, Credentials & Private Workspace
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -rf -- \
+            "$RUNNER_TEMP/src" \
+            "$RUNNER_TEMP/id_ed25519" \
+            "$RUNNER_TEMP/apple-dist.p12" \
+            "$RUNNER_TEMP/apple-dev.p12" \
+            "$RUNNER_TEMP/AppleWWDRCAG3.cer" \
+            "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" \
+            "$RUNNER_TEMP/tf_export" \
+            "$RUNNER_TEMP/ipa_verify" \
+            "$RUNNER_TEMP/ExportOptions.plist" \
+            "$RUNNER_TEMP/twk-bin-shim" \
+            "$RUNNER_TEMP"/*.log \
+            "$HOME/.appstoreconnect/private_keys"

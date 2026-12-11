@@ -3,6 +3,9 @@ name: Source CI
 on:
   push:
     branches: [main, 'claude/**']
+    paths-ignore:
+      - ".github/workflows/ios-testflight.yml"
+      - "testflight-target.json"
   workflow_dispatch:
     inputs:
       source_ref:
@@ -353,6 +356,8 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          IOS_BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
           TWK_IOS_DEV_CERT_P12_B64: ${{ secrets.TWK_IOS_DEV_CERT_P12_B64 }}
           TWK_IOS_DEV_CERT_PASSWORD: ${{ secrets.TWK_IOS_DEV_CERT_PASSWORD }}
         run: |
@@ -393,7 +398,7 @@ jobs:
           export TWK_PROTECTED_CERT_SERIAL=""
           export TWK_REUSABLE_CERT_MODE="0"
 
-          if [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; then
+          if { [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; } || [ -n "${IOS_BUILD_CERTIFICATE_BASE64:-}" ]; then
             while IFS= read -r kc_line; do
               kc_clean="$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
               if [ -n "$kc_clean" ]; then
@@ -402,27 +407,38 @@ jobs:
             done < <(security list-keychains -d user)
             ORIG_DEFAULT_KEYCHAIN="$(security default-keychain -d user | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//' || true)"
 
-            CI_P12_PATH="$RUNNER_TEMP/twk-ios-dev.p12"
-            printf '%s' "$TWK_IOS_DEV_CERT_P12_B64" | base64 --decode > "$CI_P12_PATH"
-            chmod 600 "$CI_P12_PATH"
-
-            RAW_SERIAL="$(/usr/bin/openssl pkcs12 -in "$CI_P12_PATH" -passin env:TWK_IOS_DEV_CERT_PASSWORD -clcerts -nokeys \
-              | /usr/bin/openssl x509 -noout -serial \
-              | sed -E 's/^serial=//' | tr '[:lower:]' '[:upper:]' | sed -E 's/^0+//')"
-            if [ -z "$RAW_SERIAL" ]; then
-              RAW_SERIAL="0"
-            fi
-            export TWK_PROTECTED_CERT_SERIAL="$RAW_SERIAL"
-            export TWK_REUSABLE_CERT_MODE="1"
-
             CI_KEYCHAIN_PATH="$RUNNER_TEMP/twk-ci-signing.keychain-db"
             CI_KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
             security delete-keychain "$CI_KEYCHAIN_PATH" >/dev/null 2>&1 || true
             security create-keychain -p "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$CI_KEYCHAIN_PATH"
             security unlock-keychain -p "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH"
-            security import "$CI_P12_PATH" -P "$TWK_IOS_DEV_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$CI_KEYCHAIN_PATH"
-            rm -f "$CI_P12_PATH"
+
+            if [ -n "${IOS_BUILD_CERTIFICATE_BASE64:-}" ]; then
+              CI_DIST_P12="$RUNNER_TEMP/twk-ios-dist.p12"
+              printf '%s' "$IOS_BUILD_CERTIFICATE_BASE64" | base64 --decode > "$CI_DIST_P12"
+              chmod 600 "$CI_DIST_P12"
+              security import "$CI_DIST_P12" -P "${IOS_P12_PASSWORD:-}" -A -t cert -f pkcs12 -k "$CI_KEYCHAIN_PATH"
+              rm -f "$CI_DIST_P12"
+            fi
+
+            if [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; then
+              CI_P12_PATH="$RUNNER_TEMP/twk-ios-dev.p12"
+              printf '%s' "$TWK_IOS_DEV_CERT_P12_B64" | base64 --decode > "$CI_P12_PATH"
+              chmod 600 "$CI_P12_PATH"
+
+              RAW_SERIAL="$(/usr/bin/openssl pkcs12 -in "$CI_P12_PATH" -passin env:TWK_IOS_DEV_CERT_PASSWORD -clcerts -nokeys \
+                | /usr/bin/openssl x509 -noout -serial \
+                | sed -E 's/^serial=//' | tr '[:lower:]' '[:upper:]' | sed -E 's/^0+//')"
+              if [ -z "$RAW_SERIAL" ]; then
+                RAW_SERIAL="0"
+              fi
+              export TWK_PROTECTED_CERT_SERIAL="$RAW_SERIAL"
+              export TWK_REUSABLE_CERT_MODE="1"
+              security import "$CI_P12_PATH" -P "$TWK_IOS_DEV_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$CI_KEYCHAIN_PATH"
+              rm -f "$CI_P12_PATH"
+            fi
+
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH" >/dev/null
             security list-keychains -d user -s "$CI_KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
             security default-keychain -d user -s "$CI_KEYCHAIN_PATH"
@@ -439,10 +455,10 @@ jobs:
               printf '%s\n' "$VALID_ID_OUT"
               exit 1
             fi
-            LOADED_ID_SUMMARY="$(printf '%s\n' "$VALID_ID_OUT" | grep -E '[0-9A-F]{40}' | head -n 1 | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]*//')"
-            echo "Loaded persistent reusable iOS signing identity: ${LOADED_ID_SUMMARY} (serial=${TWK_PROTECTED_CERT_SERIAL})"
+            LOADED_ID_SUMMARY="$(printf '%s\n' "$VALID_ID_OUT" | grep -E '[0-9A-F]{40}' | tr '\n' ';' | sed -E 's/^[[:space:]]*//')"
+            echo "Loaded persistent reusable iOS signing identities: ${LOADED_ID_SUMMARY} (dev_serial=${TWK_PROTECTED_CERT_SERIAL})"
           else
-            echo "::warning::TWK_IOS_DEV_CERT_P12_B64 / TWK_IOS_DEV_CERT_PASSWORD not configured; falling back to ephemeral ASC API cert mode."
+            echo "::warning::TWK_IOS_DEV_CERT_P12_B64 / IOS_BUILD_CERTIFICATE_BASE64 not configured; falling back to ephemeral ASC API cert mode."
           fi
 
           ASC_DIR="$HOME/.appstoreconnect/private_keys"
