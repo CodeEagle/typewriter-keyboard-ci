@@ -304,7 +304,7 @@ jobs:
           fi
           if ! swift test -c release --disable-sandbox "${PLUGIN_ARGS[@]}" "${SKIP_ARGS[@]}" > "$RUNNER_TEMP/swift_test.log" 2>&1; then
             echo "::error::swift test failed"
-            grep -E "(error:|failed|Test Case .* (passed|failed)|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 80 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
+            grep -E "(error:|failed|XCTAssert|Test Case .* failed|Executed [0-9]+ tests)" "$RUNNER_TEMP/swift_test.log" | head -n 120; grep -E "Test Case .* (passed|failed)" "$RUNNER_TEMP/swift_test.log" | head -n 40 || tail -n 40 "$RUNNER_TEMP/swift_test.log"
             exit 1
           fi
           grep -E "(KoiTrue3DAcceptanceTests|Test Case .* (passed|failed)|Executed [0-9]+ tests|Test run)" "$RUNNER_TEMP/swift_test.log" | tail -n 80 || true
