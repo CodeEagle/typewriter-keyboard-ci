@@ -37,7 +37,7 @@ env:
 jobs:
   ios-testflight:
     name: Cloud Archive All 11 Targets & Upload to TestFlight
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - name: Checkout Public CI Repo
@@ -45,14 +45,29 @@ jobs:
         with:
           path: ci-repo
 
-      - name: Select Latest Stable Xcode
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
           set -euo pipefail
-          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
-          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE" ]; then
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
             sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
           fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
+          swift --version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version 2>/dev/null || true)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          echo "Resolved Xcode: $(xcode-select -p) | iphoneos SDK: ${SDK_VER} (build ${SDK_BUILD})"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK >= 27 is required to eliminate ITMS-90725, got '${SDK_VER}' from $(xcode-select -p)"
+            exit 1
+          fi
 
       - name: Checkout Private Source & Resolve Version/Build Number
         id: src
@@ -140,7 +155,8 @@ jobs:
 
           if { [ -n "${TWK_IOS_DEV_CERT_P12_B64:-}" ] && [ -n "${TWK_IOS_DEV_CERT_PASSWORD:-}" ]; } || [ -n "${IOS_BUILD_CERTIFICATE_BASE64:-}" ]; then
             KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-            KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
+            # macOS 27 compatibility (actions/runner-images#14837): empty temporary keychain password avoids security unlock-keychain failure
+            KEYCHAIN_PASS=""
             ORIG_KEYCHAINS=()
             while IFS= read -r kc_line; do
               kc_clean="$(printf '%s' "$kc_line" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
@@ -282,7 +298,7 @@ jobs:
           codesign --verify --deep --strict "$APP_BUNDLE"
 
           python3 - "$APP_BUNDLE" "$BUILD_NUMBER" <<'PY'
-          import glob, os, plistlib, sys
+          import glob, os, plistlib, re, sys
           app = sys.argv[1]
           expected_build = sys.argv[2]
           bundles = (
@@ -298,17 +314,25 @@ jobs:
               bid = info.get("CFBundleIdentifier")
               sv = info.get("CFBundleShortVersionString")
               bv = info.get("CFBundleVersion")
-              print(f"  - {os.path.basename(b):44s} id={bid} v={sv} build={bv}")
+              sdk_name = str(info.get("DTSDKName") or "")
+              dt_xcode = str(info.get("DTXcode") or "")
+              print(f"  - {os.path.basename(b):44s} id={bid} v={sv} build={bv} DTSDKName={sdk_name} DTXcode={dt_xcode}")
               short_versions.add(sv)
               assert bv == expected_build, f"CFBundleVersion mismatch in {b}: {bv} != {expected_build}"
+              m = re.match(r"^iphoneos(\d+)", sdk_name)
+              assert m and int(m.group(1)) >= 27, (
+                  f"ITMS-90725 guard failed in {os.path.basename(b)}: DTSDKName={sdk_name!r} (must be iphoneos27 or later)"
+              )
           assert len(short_versions) == 1, f"Inconsistent CFBundleShortVersionString across targets: {short_versions}"
           PY
           SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Info.plist")"
           BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Info.plist")"
+          DT_SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$APP_BUNDLE/Info.plist")"
           rm -rf "$UNPACK_DIR"
           echo "SHORT_VER=$SHORT_VER" >> "$GITHUB_ENV"
           echo "BUNDLE_VER=$BUNDLE_VER" >> "$GITHUB_ENV"
-          echo "Verified IPA: KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, 11/11 targets aligned)"
+          echo "DT_SDK_NAME=$DT_SDK_NAME" >> "$GITHUB_ENV"
+          echo "Verified IPA: KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, DTSDKName=${DT_SDK_NAME}, 11/11 targets aligned)"
 
       - name: Upload Signed IPA to App Store Connect TestFlight
         env:
@@ -316,7 +340,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
-          echo "Uploading $IPA_FILE (v${SHORT_VER} Build ${BUNDLE_VER}) to App Store Connect TestFlight..."
+          echo "Uploading $IPA_FILE (v${SHORT_VER} Build ${BUNDLE_VER}, SDK ${DT_SDK_NAME}) to App Store Connect TestFlight..."
           set +e
           xcrun altool --upload-app \
             --type ios \
@@ -326,6 +350,10 @@ jobs:
           ALTOOL_RC=$?
           set -e
           cat "$RUNNER_TEMP/altool_upload.log"
+          if grep -q "ITMS-90725" "$RUNNER_TEMP/altool_upload.log"; then
+            echo "::error::ITMS-90725 SDK version warning detected in App Store Connect upload output!"
+            exit 1
+          fi
           if [ "$ALTOOL_RC" -ne 0 ]; then
             if grep -qiE "redundant binary upload|bundle version must be higher|already been used" "$RUNNER_TEMP/altool_upload.log"; then
               echo "::warning::TestFlight already has v${SHORT_VER} (Build ${BUNDLE_VER}); skipping duplicate upload"
@@ -334,7 +362,7 @@ jobs:
             echo "::error::xcrun altool upload failed with exit code $ALTOOL_RC"
             exit "$ALTOOL_RC"
           fi
-          echo "- **ios-testflight**: uploaded KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, \`${SHORT_SHA}\`) -> App Store Connect TestFlight" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **ios-testflight**: uploaded KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, \`${SHORT_SHA}\`, SDK \`${DT_SDK_NAME}\`, 0 ITMS-90725 warnings) -> App Store Connect TestFlight" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Sync $6.99 USD Global Buyout Pricing via asc CLI
         env:

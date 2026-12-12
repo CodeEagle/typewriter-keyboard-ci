@@ -32,9 +32,30 @@ env:
 
 jobs:
   fish-modeling-perf-release:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
+        run: |
+          set -euo pipefail
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::Expected iphoneos SDK >= 27 on xcode-27 runner, got '${SDK_VER}'"
+            exit 1
+          fi
+
       - name: Checkout Private Source
         env:
           TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}

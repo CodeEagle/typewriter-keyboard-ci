@@ -34,7 +34,7 @@ on:
         default: true
         type: boolean
       run_ios_ime_parity:
-        description: Boot iOS Simulator on macOS-15 and benchmark Keysmith IME vs Apple System IME (Wubihua/Pinyin26/T9/EN/JA)
+        description: Boot iOS Simulator on macOS 27 (xcode-27) and benchmark Keysmith IME vs Apple System IME (Wubihua/Pinyin26/T9/EN/JA)
         required: false
         default: false
         type: boolean
@@ -199,9 +199,33 @@ jobs:
 
   ios-swiftpm:
     if: ${{ github.event_name == 'push' || inputs.run_ios }}
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
+        run: |
+          set -euo pipefail
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version 2>/dev/null || true)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          echo "Resolved Xcode: $(xcode-select -p) | iphoneos SDK: ${SDK_VER} (build ${SDK_BUILD})"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK >= 27 is required to eliminate ITMS-90725, got '${SDK_VER}' from $(xcode-select -p)"
+            exit 1
+          fi
+
       - name: Checkout private source
         env:
           TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
@@ -330,6 +354,11 @@ jobs:
             echo "::error::Built .app bundle not found"
             exit 1
           fi
+          UNSIGNED_SDK="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$APP_PATH/Info.plist" 2>/dev/null || true)"
+          if ! [[ "$UNSIGNED_SDK" =~ ^iphoneos([0-9]+) ]] || [ "${BASH_REMATCH[1]}" -lt 27 ]; then
+            echo "::error::ITMS-90725 guard failed: unsigned IPA DTSDKName='${UNSIGNED_SDK}' (expected iphoneos27+)"
+            exit 1
+          fi
           cp -R "$APP_PATH" "$RUNNER_TEMP/ipa_stage/Payload/"
           (cd "$RUNNER_TEMP/ipa_stage" && zip -qry "$RUNNER_TEMP/release_out/typewriter-ios-unsigned.ipa" Payload)
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
@@ -369,11 +398,13 @@ jobs:
           fi
 
           cd "$RUNNER_TEMP/src"
-          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_16*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
-          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE" ]; then
-            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
-          fi
           xcodebuild -version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK >= 27 is required for TestFlight archive, got '${SDK_VER}'"
+            exit 1
+          fi
 
           if [ -f Core/target/aarch64-apple-ios/release/libtypewriter_core.a ]; then
             mkdir -p Core/target/apple
@@ -408,7 +439,8 @@ jobs:
             ORIG_DEFAULT_KEYCHAIN="$(security default-keychain -d user | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//' || true)"
 
             CI_KEYCHAIN_PATH="$RUNNER_TEMP/twk-ci-signing.keychain-db"
-            CI_KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
+            # macOS 27 compatibility (actions/runner-images#14837): empty temporary keychain password avoids security unlock-keychain failure
+            CI_KEYCHAIN_PASS=""
             security delete-keychain "$CI_KEYCHAIN_PATH" >/dev/null 2>&1 || true
             security create-keychain -p "$CI_KEYCHAIN_PASS" "$CI_KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$CI_KEYCHAIN_PATH"
@@ -807,8 +839,13 @@ jobs:
           TF_APP="$(find "$RUNNER_TEMP/tf_unzip/Payload" -maxdepth 1 -name '*.app' -type d | head -n 1)"
           SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$TF_APP/Info.plist")"
           BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$TF_APP/Info.plist")"
+          DT_SDK_NAME="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$TF_APP/Info.plist" 2>/dev/null || true)"
+          if ! [[ "$DT_SDK_NAME" =~ ^iphoneos([0-9]+) ]] || [ "${BASH_REMATCH[1]}" -lt 27 ]; then
+            echo "::error::ITMS-90725 guard failed: exported TestFlight IPA DTSDKName='${DT_SDK_NAME}' (expected iphoneos27+)"
+            exit 1
+          fi
           rm -rf "$RUNNER_TEMP/tf_unzip"
-          echo "Prepared TestFlight IPA: v${SHORT_VER} (Build ${BUNDLE_VER})"
+          echo "Prepared TestFlight IPA: v${SHORT_VER} (Build ${BUNDLE_VER}, DTSDKName=${DT_SDK_NAME})"
 
           set +e
           xcrun altool --upload-app \
@@ -819,6 +856,10 @@ jobs:
           ALTOOL_RC=$?
           set -e
           cat "$RUNNER_TEMP/altool_tf.log"
+          if grep -q "ITMS-90725" "$RUNNER_TEMP/altool_tf.log"; then
+            echo "::error::ITMS-90725 SDK version warning detected in TestFlight upload output!"
+            exit 1
+          fi
 
           if [ "$ALTOOL_RC" -ne 0 ]; then
             if grep -qiE "redundant binary upload|bundle version must be higher|already been used" "$RUNNER_TEMP/altool_tf.log"; then
@@ -829,7 +870,7 @@ jobs:
             echo "::error::altool TestFlight upload failed (exit $ALTOOL_RC)"
             exit "$ALTOOL_RC"
           fi
-          echo "- **ios-testflight**: uploaded v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`) -> TestFlight (Internal Testers)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **ios-testflight**: uploaded v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`, SDK \`$DT_SDK_NAME\`) -> TestFlight (Internal Testers)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private workspace and build outputs
         if: always()
@@ -839,9 +880,33 @@ jobs:
 
   ios-visual-verify:
     if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
+        run: |
+          set -euo pipefail
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version 2>/dev/null || true)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          echo "Resolved Xcode: $(xcode-select -p) | iphoneos SDK: ${SDK_VER} (build ${SDK_BUILD})"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK >= 27 is required to eliminate ITMS-90725, got '${SDK_VER}' from $(xcode-select -p)"
+            exit 1
+          fi
+
       - name: Checkout private source
         env:
           TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
@@ -1077,9 +1142,30 @@ jobs:
 
   ios-ime-parity:
     if: ${{ inputs.run_ios_ime_parity }}
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
+        run: |
+          set -euo pipefail
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::Expected iphoneos SDK >= 27 on xcode-27 runner, got '${SDK_VER}'"
+            exit 1
+          fi
+
       - name: Checkout private source
         env:
           TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
