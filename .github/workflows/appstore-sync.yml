@@ -1,0 +1,326 @@
+name: App Store Media Capture & Live ASC Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch or tag in private CodeEagle/TypewriterKeyboard"
+        required: true
+        default: "main"
+        type: string
+      source_sha:
+        description: "Optional exact 40-char commit SHA in CodeEagle/TypewriterKeyboard"
+        required: false
+        default: ""
+        type: string
+      sync_asc:
+        description: "Upload 39-locale metadata, 6.9/6.5 screenshots & App Previews to live App Store Connect (6841386928)"
+        required: true
+        default: true
+        type: boolean
+      media_mode:
+        description: "ASC media upload scope: key-locales (en-US, zh-Hans, zh-Hant) | primary-only | all-locales"
+        required: false
+        default: "key-locales"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twk-appstore-sync
+  cancel-in-progress: false
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  appstore-capture-and-sync:
+    name: Cloud Xcode 27 6.9"/6.5" Capture, Render & ASC Sync
+    runs-on: xcode-27
+    timeout-minutes: 50
+    steps:
+      - name: Select Xcode 27+ & Assert iOS 27+ SDK
+        run: |
+          set -euo pipefail
+          sw_vers
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
+            BEST_XCODE="/Applications/Xcode.app"
+          fi
+          if [ -n "$BEST_XCODE" ] && [ -d "$BEST_XCODE/Contents/Developer" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [ -z "$SDK_MAJOR" ] || ! [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] || [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::iOS SDK >= 27 is required, got '${SDK_VER}'"
+            exit 1
+          fi
+
+      - name: Checkout Private Source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+          INPUT_REF: ${{ inputs.source_ref }}
+          INPUT_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::Missing TWK_SOURCE_SSH_KEY secret"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          TARGET_REF="${INPUT_REF:-main}"
+          git clone --filter=blob:none --no-tags --branch "$TARGET_REF" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${INPUT_SHA:-}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "$INPUT_SHA" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "$INPUT_SHA" >/dev/null 2>&1
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          ACTUAL_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+          SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
+          COMMIT_COUNT="$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)"
+          PROJ_VER="$(python3 -c 'import re,sys; m=re.search(r"CURRENT_PROJECT_VERSION:\s*\"?([0-9]+)\"?", open(sys.argv[1]).read()); print(m.group(1) if m else "0")' "$RUNNER_TEMP/src/project.yml")"
+          RESOLVED_BUILD="$(( PROJ_VER > COMMIT_COUNT ? PROJ_VER : COMMIT_COUNT ))"
+          echo "ACTUAL_SHA=$ACTUAL_SHA" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$RESOLVED_BUILD" >> "$GITHUB_ENV"
+          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (ref=${TARGET_REF}, build=${RESOLVED_BUILD})"
+
+      - name: Run Shader Parity Preflight & 39-Locale Metadata Audit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          python3 Scripts/image_to_3d_stencil.py --self-test
+          python3 Scripts/image_to_3d_static_preflight.py --code-only
+          python3 Scripts/sync_gles3_shaders.py --check
+          python3 AppStore/scripts/generate_all_locales.py
+
+      - name: Install Media Dependencies (xcodegen, ffmpeg, Pillow, Headless Chromium)
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+          python3 -c 'import PIL' >/dev/null 2>&1 || python3 -m pip install --user --break-system-packages --quiet pillow
+
+          CHROME_BIN=""
+          for c in \
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+            "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" \
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+            "$(command -v google-chrome || true)" \
+            "$(command -v chromium || true)"; do
+            if [ -n "$c" ] && [ -x "$c" ]; then
+              CHROME_BIN="$c"
+              break
+            fi
+          done
+          if [ -z "$CHROME_BIN" ]; then
+            echo "Installing chrome-headless-shell via @puppeteer/browsers..."
+            npx --yes @puppeteer/browsers install chrome-headless-shell@stable --path "$RUNNER_TEMP/chrome"
+            CHROME_BIN="$(find "$RUNNER_TEMP/chrome" -type f -name 'chrome-headless-shell' | head -n 1)"
+          fi
+          if [ -z "$CHROME_BIN" ] || [ ! -x "$CHROME_BIN" ]; then
+            echo "::error::Failed to resolve headless Chromium binary"
+            exit 1
+          fi
+          echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
+          echo "Resolved CHROME_BIN=$CHROME_BIN"
+
+      - name: Build Rust Core & TypewriterKeyboardApp for iOS Simulator
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Core/Cargo.toml ]; then
+            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            mkdir -p Core/target/apple
+            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+          fi
+          xcodegen generate
+          mkdir -p "$RUNNER_TEMP/ios_sim_build"
+          if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
+              -scheme TypewriterKeyboardApp \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+              build > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
+            echo "::error::xcodebuild iphonesimulator failed"
+            grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_sim.log" | head -n 80 || tail -n 50 "$RUNNER_TEMP/xcode_sim.log"
+            exit 1
+          fi
+          APP_PATH="$(find "$RUNNER_TEMP/ios_sim_build" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::Simulator .app bundle not found"
+            exit 1
+          fi
+          echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Boot 6.9" Pro Max Simulator & Capture Live Hardware Screenshots + 60fps Video
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          bash AppStore/scripts/capture_raw_v2.sh "$SIM_APP_PATH" "$RUNNER_TEMP/src/AppStore/raw_v2"
+
+      - name: Render 36 RGB Screenshots, 3 Stereo App Previews, Promo Kit & SelfStudio Web Showcase
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/web_showcase" "$RUNNER_TEMP/appstore_bundle"
+          python3 AppStore/scripts/render_screenshots.py
+          python3 AppStore/scripts/build_preview_video.py
+          python3 AppStore/scripts/render_promo_kit.py
+          python3 AppStore/scripts/render_web_showcase.py --out-dir "$RUNNER_TEMP/web_showcase"
+
+          python3 - "$RUNNER_TEMP/src/AppStore" "$RUNNER_TEMP/web_showcase" <<'PY'
+          import json, pathlib, subprocess, sys
+          from PIL import Image
+
+          appstore = pathlib.Path(sys.argv[1])
+          web_dir = pathlib.Path(sys.argv[2])
+          expected_shots = [
+              "01_hero.png",
+              "02_seven_biomes.png",
+              "03_day_night_workshop.png",
+              "04_steel_acoustics.png",
+              "05_plasma_arcs.png",
+              "06_offline_craft.png",
+          ]
+          for loc in ("en-US", "zh-Hans", "zh-Hant"):
+              for dtype, sz in (("IPHONE_69", (1320, 2868)), ("IPHONE_65", (1284, 2778))):
+                  d = appstore / "screenshots" / loc / dtype
+                  names = sorted(p.name for p in d.glob("*.png"))
+                  assert names == expected_shots, f"{loc}/{dtype} mismatch: {names}"
+                  for fn in names:
+                      assert "sanctuar" not in fn.lower(), f"Forbidden filename: {fn}"
+                      with Image.open(d / fn) as im:
+                          assert im.size == sz and im.mode == "RGB", f"{d/fn}: size={im.size} mode={im.mode}"
+
+              mp4s = list((appstore / "previews" / loc).glob("*.mp4"))
+              assert len(mp4s) == 1, f"Expected 1 MP4 in previews/{loc}, got {mp4s}"
+              probe = json.loads(
+                  subprocess.check_output(
+                      ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(mp4s[0])],
+                      text=True,
+                  )
+              )
+              dur = float(probe["format"]["duration"])
+              assert 15.0 <= dur <= 30.0, f"{mp4s[0]} duration {dur}s outside Apple 15-30s spec"
+              streams = {s["codec_type"]: s for s in probe["streams"]}
+              v, a = streams["video"], streams["audio"]
+              assert (int(v["width"]), int(v["height"])) == (886, 1920), f"Bad video dims: {v}"
+              assert v["codec_name"] == "h264" and v["pix_fmt"] == "yuv420p", f"Bad video codec: {v}"
+              assert a["codec_name"] == "aac" and int(a["channels"]) == 2 and int(a["sample_rate"]) == 44100, f"Bad audio: {a}"
+
+          for idx in range(1, 5):
+              with Image.open(web_dir / f"hero-{idx}.png") as im:
+                  assert im.size == (1920, 1080) and im.mode == "RGB"
+          with Image.open(web_dir / "icon.png") as im:
+              assert im.size == (512, 512) and im.mode == "RGB"
+
+          print("ALL 36 RGB Screenshots + 3 Stereo App Previews + 5 SelfStudio Web PNGs PASSED Apple Spec Gate!")
+          PY
+
+          mkdir -p "$RUNNER_TEMP/appstore_bundle/raw_v2"
+          cp -R "$RUNNER_TEMP/src/AppStore/screenshots" "$RUNNER_TEMP/appstore_bundle/screenshots"
+          cp -R "$RUNNER_TEMP/src/AppStore/previews" "$RUNNER_TEMP/appstore_bundle/previews"
+          cp -R "$RUNNER_TEMP/src/AppStore/promotional" "$RUNNER_TEMP/appstore_bundle/promotional"
+          cp -R "$RUNNER_TEMP/web_showcase" "$RUNNER_TEMP/appstore_bundle/web_showcase"
+          cp "$RUNNER_TEMP/src/AppStore/raw_v2"/raw_v2_*.png "$RUNNER_TEMP/appstore_bundle/raw_v2/"
+          cp "$RUNNER_TEMP/src/AppStore/raw_v2"/*.json "$RUNNER_TEMP/appstore_bundle/raw_v2/"
+
+      - name: Sync 39 Locales, Localized Screenshots & App Previews to Live App Store Connect (6841386928)
+        if: ${{ inputs.sync_asc }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          MEDIA_MODE: ${{ inputs.media_mode || 'key-locales' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
+            echo "::error::Missing ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY_BASE64 secrets"
+            exit 1
+          fi
+          if ! command -v asc >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install asc
+          fi
+
+          ASC_DIR="$HOME/.appstoreconnect/private_keys"
+          P8_PATH="$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$ASC_DIR"
+          printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$P8_PATH"
+          chmod 600 "$P8_PATH"
+
+          export ASC_BYPASS_KEYCHAIN=1
+          export ASC_PRIVATE_KEY_PATH="$P8_PATH"
+          export ASC_KEY_ID
+          export ASC_ISSUER_ID
+
+          cd "$RUNNER_TEMP/src"
+          APP_ID=6841386928 MEDIA_MODE="$MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+
+          VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --state PREPARE_FOR_SUBMISSION --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
+          {
+            echo "## App Store Connect Live Sync Summary (\`6841386928\` · \`${SHORT_SHA}\`)"
+            echo "- Version ID (\`PREPARE_FOR_SUBMISSION\`): \`${VERSION_ID}\`"
+            for loc in en-US zh-Hans zh-Hant; do
+              LOC_ID="$(asc localizations list --version "$VERSION_ID" --locale "$loc" --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
+              echo "### Locale \`$loc\` (\`$LOC_ID\`)"
+              echo '```'
+              asc screenshots list --version-localization "$LOC_ID" --output table || true
+              asc video-previews list --version-localization "$LOC_ID" --output table || true
+              echo '```'
+            done
+            echo "### \`asc validate\` Pre-Submission Check"
+            echo '```'
+            asc validate --app 6841386928 --version-id "$VERSION_ID" --platform IOS --output table || true
+            echo '```'
+          } | tee -a "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Rendered App Store Assets & ASC Audit Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: appstore-v443-assets-${{ env.SHORT_SHA || github.run_id }}
+          path: ${{ runner.temp }}/appstore_bundle
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Cleanup Credentials & Private Workspace
+        if: always()
+        run: |
+          rm -rf -- \
+            "$RUNNER_TEMP/src" \
+            "$RUNNER_TEMP/id_ed25519" \
+            "$RUNNER_TEMP/id_aquatic_ed25519" \
+            "$RUNNER_TEMP/ios_sim_build" \
+            "$RUNNER_TEMP/web_showcase" \
+            "$RUNNER_TEMP/appstore_bundle" \
+            "$RUNNER_TEMP/chrome" \
+            "$RUNNER_TEMP"/*.log \
+            "$HOME/.appstoreconnect/private_keys"

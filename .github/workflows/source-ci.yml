@@ -5,6 +5,7 @@ on:
     branches: [main, 'claude/**']
     paths-ignore:
       - ".github/workflows/ios-testflight.yml"
+      - ".github/workflows/appstore-sync.yml"
       - "testflight-target.json"
   workflow_dispatch:
     inputs:
