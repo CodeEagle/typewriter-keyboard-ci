@@ -1,6 +1,11 @@
 name: App Store Media Capture & Live ASC Sync
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/appstore-sync.yml"
+      - "appstore-target.json"
   workflow_dispatch:
     inputs:
       source_ref:
@@ -25,7 +30,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: twk-appstore-sync
@@ -40,6 +45,11 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 50
     steps:
+      - name: Checkout Public CI Repo
+        uses: actions/checkout@v4
+        with:
+          path: ci-repo
+
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
           set -euo pipefail
@@ -62,29 +72,45 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout Private Source
+      - name: Checkout Private Source & Resolve Target Config
         env:
           TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
           AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.source_ref }}
           INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_SYNC_ASC: ${{ inputs.sync_asc }}
+          INPUT_MEDIA_MODE: ${{ inputs.media_mode }}
         run: |
           set -euo pipefail
           if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
             echo "::error::Missing TWK_SOURCE_SSH_KEY secret"
             exit 1
           fi
+
+          TARGET_REF="${INPUT_REF:-}"
+          TARGET_SHA="${INPUT_SHA:-}"
+          SYNC_ASC_FLAG="${INPUT_SYNC_ASC:-true}"
+          RESOLVED_MEDIA_MODE="${INPUT_MEDIA_MODE:-key-locales}"
+
+          if [ "${EVENT_NAME:-}" != "workflow_dispatch" ] && [ -f "ci-repo/appstore-target.json" ]; then
+            TARGET_REF="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("source_ref") or "main")')"
+            TARGET_SHA="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("source_sha") or "")')"
+            SYNC_ASC_FLAG="$(python3 -c 'import json; print("true" if json.load(open("ci-repo/appstore-target.json")).get("sync_asc", True) else "false")')"
+            RESOLVED_MEDIA_MODE="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("media_mode") or "key-locales")')"
+          fi
+          TARGET_REF="${TARGET_REF:-main}"
+
           mkdir -p ~/.ssh
           ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
           printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
           chmod 600 "$RUNNER_TEMP/id_ed25519"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 
-          TARGET_REF="${INPUT_REF:-main}"
           git clone --filter=blob:none --no-tags --branch "$TARGET_REF" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
-          if [ -n "${INPUT_SHA:-}" ]; then
-            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "$INPUT_SHA" >/dev/null 2>&1
-            git -C "$RUNNER_TEMP/src" checkout --detach "$INPUT_SHA" >/dev/null 2>&1
+          if [ -n "$TARGET_SHA" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "$TARGET_SHA" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "$TARGET_SHA" >/dev/null 2>&1
           fi
           if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
             printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
@@ -93,6 +119,10 @@ jobs:
               git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
           fi
           ACTUAL_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+          if [ -n "$TARGET_SHA" ] && [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::HEAD SHA mismatch: expected $TARGET_SHA, got $ACTUAL_SHA"
+            exit 1
+          fi
           SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
           COMMIT_COUNT="$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)"
           PROJ_VER="$(python3 -c 'import re,sys; m=re.search(r"CURRENT_PROJECT_VERSION:\s*\"?([0-9]+)\"?", open(sys.argv[1]).read()); print(m.group(1) if m else "0")' "$RUNNER_TEMP/src/project.yml")"
@@ -100,7 +130,9 @@ jobs:
           echo "ACTUAL_SHA=$ACTUAL_SHA" >> "$GITHUB_ENV"
           echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$RESOLVED_BUILD" >> "$GITHUB_ENV"
-          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (ref=${TARGET_REF}, build=${RESOLVED_BUILD})"
+          echo "SYNC_ASC_FLAG=$SYNC_ASC_FLAG" >> "$GITHUB_ENV"
+          echo "RESOLVED_MEDIA_MODE=$RESOLVED_MEDIA_MODE" >> "$GITHUB_ENV"
+          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (ref=${TARGET_REF}, build=${RESOLVED_BUILD}, sync_asc=${SYNC_ASC_FLAG}, media_mode=${RESOLVED_MEDIA_MODE})"
 
       - name: Run Shader Parity Preflight & 39-Locale Metadata Audit
         run: |
@@ -254,12 +286,11 @@ jobs:
           cp "$RUNNER_TEMP/src/AppStore/raw_v2"/*.json "$RUNNER_TEMP/appstore_bundle/raw_v2/"
 
       - name: Sync 39 Locales, Localized Screenshots & App Previews to Live App Store Connect (6841386928)
-        if: ${{ inputs.sync_asc }}
+        if: ${{ env.SYNC_ASC_FLAG == 'true' }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
-          MEDIA_MODE: ${{ inputs.media_mode || 'key-locales' }}
         run: |
           set -euo pipefail
           if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
@@ -282,27 +313,45 @@ jobs:
           export ASC_ISSUER_ID
 
           cd "$RUNNER_TEMP/src"
-          APP_ID=6841386928 MEDIA_MODE="$MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
 
           VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --state PREPARE_FOR_SUBMISSION --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
           {
-            echo "## App Store Connect Live Sync Summary (\`6841386928\` · \`${SHORT_SHA}\`)"
-            echo "- Version ID (\`PREPARE_FOR_SUBMISSION\`): \`${VERSION_ID}\`"
+            echo ""
+            echo "=== App Store Connect Live Sync Summary (6841386928 · ${SHORT_SHA}) ==="
+            echo "Version ID (PREPARE_FOR_SUBMISSION): ${VERSION_ID}"
             for loc in en-US zh-Hans zh-Hant; do
               LOC_ID="$(asc localizations list --version "$VERSION_ID" --locale "$loc" --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
-              echo "### Locale \`$loc\` (\`$LOC_ID\`)"
-              echo '```'
+              echo "--- Locale $loc ($LOC_ID) ---"
               asc screenshots list --version-localization "$LOC_ID" --output table || true
               asc video-previews list --version-localization "$LOC_ID" --output table || true
-              echo '```'
             done
-            echo "### \`asc validate\` Pre-Submission Check"
-            echo '```'
+            echo "--- asc validate Pre-Submission Check ---"
             asc validate --app 6841386928 --version-id "$VERSION_ID" --platform IOS --output table || true
-            echo '```'
           } | tee -a "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Rendered App Store Assets & ASC Audit Report
+      - name: Publish Rendered App Store Assets Bundle to GitHub Release & Artifact
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "$RUNNER_TEMP/appstore_bundle" ]; then
+            exit 0
+          fi
+          TAG="appstore-assets-${SHORT_SHA:-latest}"
+          TARBALL="$RUNNER_TEMP/appstore-v443-assets-${SHORT_SHA:-latest}.tar.gz"
+          tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$TARBALL" .
+          shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --prerelease \
+            --title "App Store Marketing Assets ($TAG)" \
+            --notes "Public App Store 6.9/6.5 RGB screenshots, App Previews, SelfStudio web showcase & ASC live sync report for ${SHORT_SHA:-latest}." >/dev/null 2>&1 || true
+          gh release upload "$TAG" "$TARBALL" "${TARBALL}.sha256" --repo "${{ github.repository }}" --clobber
+          echo "Published App Store marketing bundle to Release $TAG"
+
+      - name: Upload Actions Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -322,5 +371,6 @@ jobs:
             "$RUNNER_TEMP/web_showcase" \
             "$RUNNER_TEMP/appstore_bundle" \
             "$RUNNER_TEMP/chrome" \
+            "$RUNNER_TEMP"/*.tar.gz* \
             "$RUNNER_TEMP"/*.log \
             "$HOME/.appstoreconnect/private_keys"
