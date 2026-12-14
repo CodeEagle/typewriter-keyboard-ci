@@ -38,7 +38,7 @@ jobs:
   ios-testflight:
     name: Cloud Archive All 11 Targets & Upload to TestFlight
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout Public CI Repo
         uses: actions/checkout@v4
@@ -500,6 +500,182 @@ jobs:
           if command -v asc >/dev/null 2>&1; then
             ASC_BYPASS_KEYCHAIN=1 ASC_PRIVATE_KEY_PATH="$P8_PATH" asc app-setup pricing set --app 6841386928 --price 6.99 --base-territory USA || true
           fi
+
+      - name: Wait for VALID Build, Attach to ASC 1.0 (PREPARE_FOR_SUBMISSION) & Validate Zero Errors
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_APP_ID: "6841386928"
+        run: |
+          set -euo pipefail
+          if ! command -v asc >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install asc
+          fi
+
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" <<'PY'
+          import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env = sys.argv[1:7]
+          min_build = int(expected_build_str)
+
+          def b64u(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          def der_to_raw_ecdsa(der: bytes) -> bytes:
+              idx = 2
+              if der[1] & 0x80:
+                  idx = 2 + (der[1] & 0x7F)
+              assert der[idx] == 0x02
+              r_len = der[idx + 1]
+              r = der[idx + 2 : idx + 2 + r_len].lstrip(b"\x00").rjust(32, b"\x00")
+              idx = idx + 2 + r_len
+              assert der[idx] == 0x02
+              s_len = der[idx + 1]
+              s = der[idx + 2 : idx + 2 + s_len].lstrip(b"\x00").rjust(32, b"\x00")
+              return r + s
+
+          def make_jwt() -> str:
+              now = int(time.time())
+              hdr = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+              pay = b64u(json.dumps({"iss": issuer_id, "iat": now - 15, "exp": now + 900, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+              sig_in = f"{hdr}.{pay}".encode("ascii")
+              der = subprocess.check_output(["/usr/bin/openssl", "dgst", "-sha256", "-sign", p8_path], input=sig_in)
+              return f"{hdr}.{pay}.{b64u(der_to_raw_ecdsa(der))}"
+
+          def asc_req(method: str, path: str, body=None):
+              token = make_jwt()
+              url = path if path.startswith("http") else f"https://api.appstoreconnect.apple.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/json")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      return json.loads(raw.decode("utf-8")) if raw else {}
+              except urllib.error.HTTPError as e:
+                  err_txt = e.read().decode("utf-8", errors="replace")
+                  print(f"[ASC HTTP {e.code}] {method} {url}: {err_txt}", file=sys.stderr)
+                  raise
+
+          vers = asc_req("GET", f"/v1/apps/{app_id}/appStoreVersions?filter[platform]=IOS&filter[appStoreState]=PREPARE_FOR_SUBMISSION")
+          v_list = vers.get("data") or []
+          if not v_list:
+              raise RuntimeError(f"No PREPARE_FOR_SUBMISSION iOS version found for app {app_id}")
+          ver_id = v_list[0]["id"]
+          ver_str = v_list[0].get("attributes", {}).get("versionString", "1.0")
+          print(f"[ASC] Resolved editable iOS version: {ver_str} (id={ver_id}, state=PREPARE_FOR_SUBMISSION)")
+
+          deadline = time.time() + 1200
+          target_build = None
+          while True:
+              b_resp = asc_req("GET", f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=20")
+              candidates = []
+              for b in b_resp.get("data") or []:
+                  b_ver = str(b.get("attributes", {}).get("version", "0")).strip()
+                  if b_ver.isdigit() and int(b_ver) >= min_build:
+                      candidates.append((int(b_ver), b))
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              if candidates:
+                  best_num, best_b = candidates[0]
+                  p_state = best_b.get("attributes", {}).get("processingState", "")
+                  print(f"[ASC] Polling Build {best_num} (id={best_b['id']}): processingState={p_state}")
+                  if p_state == "VALID":
+                      target_build = best_b
+                      break
+                  if p_state in ("FAILED", "INVALID"):
+                      raise RuntimeError(f"Build {best_num} entered terminal error state {p_state}")
+              else:
+                  print(f"[ASC] Waiting for Build >= {min_build} to appear in App Store Connect builds endpoint...")
+              if time.time() >= deadline:
+                  raise RuntimeError(f"Timed out after 1200s waiting for Build >= {min_build} to reach VALID")
+              time.sleep(20)
+
+          b_id = target_build["id"]
+          b_num = str(target_build["attributes"]["version"])
+          if target_build.get("attributes", {}).get("usesNonExemptEncryption") is not False:
+              asc_req("PATCH", f"/v1/builds/{b_id}", {
+                  "data": {"type": "builds", "id": b_id, "attributes": {"usesNonExemptEncryption": False}}
+              })
+              print(f"[ASC] Patched usesNonExemptEncryption=false on Build {b_num} ({b_id})")
+
+          asc_req("PATCH", f"/v1/appStoreVersions/{ver_id}/relationships/build", {
+              "data": {"type": "builds", "id": b_id}
+          })
+          attached = asc_req("GET", f"/v1/appStoreVersions/{ver_id}/build").get("data") or {}
+          attached_ver = str((attached.get("attributes") or {}).get("version") or "")
+          assert attached.get("id") == b_id and attached_ver == b_num, (
+              f"Build attachment verification failed: got id={attached.get('id')} version={attached_ver}"
+          )
+          print(f"[ASC] Verified Build {b_num} ({b_id}) is attached to iOS version {ver_str} ({ver_id}, PREPARE_FOR_SUBMISSION)")
+
+          with open(github_env, "a", encoding="utf-8") as f:
+              f.write(f"ASC_VERSION_ID={ver_id}\n")
+              f.write(f"ASC_VERSION_STRING={ver_str}\n")
+              f.write(f"ASC_ATTACHED_BUILD={b_num}\n")
+              f.write(f"ASC_ATTACHED_BUILD_ID={b_id}\n")
+          PY
+
+          export ASC_BYPASS_KEYCHAIN=1
+          export ASC_PRIVATE_KEY_PATH="$P8_PATH"
+          VALIDATE_ARGS=(--app 6841386928 --version-id "$ASC_VERSION_ID" --platform IOS)
+          if asc validate --help 2>&1 | grep -q -- "--ipa" && [ -n "${IPA_FILE:-}" ] && [ -f "$IPA_FILE" ]; then
+            VALIDATE_ARGS+=(--ipa "$IPA_FILE")
+          fi
+          echo "=== Running asc validate (${VALIDATE_ARGS[*]}) ==="
+          asc validate "${VALIDATE_ARGS[@]}" --output json > "$RUNNER_TEMP/asc_validate.json"
+          asc validate "${VALIDATE_ARGS[@]}" --output table | tee "$RUNNER_TEMP/asc_validate_table.txt"
+
+          python3 - "$RUNNER_TEMP/asc_validate.json" <<'PY'
+          import json, sys
+          payload = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+
+          def extract_counts(obj):
+              if isinstance(obj, dict):
+                  if "errorCount" in obj or "errors" in obj:
+                      e = obj.get("errorCount", obj.get("errors"))
+                      b = obj.get("blockingCount", obj.get("blocking", 0))
+                      if isinstance(e, int):
+                          return e, (b if isinstance(b, int) else 0)
+                  for v in obj.values():
+                      res = extract_counts(v)
+                      if res is not None:
+                          return res
+              elif isinstance(obj, list):
+                  for it in obj:
+                      res = extract_counts(it)
+                      if res is not None:
+                          return res
+              return None
+
+          counts = extract_counts(payload)
+          sev_errors = []
+          def find_sev_errors(obj):
+              if isinstance(obj, dict):
+                  sev = str(obj.get("severity") or "").lower()
+                  blk = obj.get("blocking") is True
+                  if sev == "error" or blk:
+                      sev_errors.append(obj)
+                  for v in obj.values():
+                      find_sev_errors(v)
+              elif isinstance(obj, list):
+                  for it in obj:
+                      find_sev_errors(it)
+          find_sev_errors(payload)
+          print(f"[asc validate] parsed summary counts={counts}, error/blocking findings={len(sev_errors)}")
+          if (counts is not None and (counts[0] > 0 or counts[1] > 0)) or len(sev_errors) > 0:
+              raise SystemExit(f"asc validate reported errors/blocking issues: counts={counts} items={sev_errors}")
+          PY
+
+          {
+            echo "- **asc-attach & validate**: attached Build \`${ASC_ATTACHED_BUILD}\` (\`${ASC_ATTACHED_BUILD_ID}\`) to iOS Version \`${ASC_VERSION_STRING}\` (\`${ASC_VERSION_ID}\`, \`PREPARE_FOR_SUBMISSION\`, NOT submitted) — \`asc validate\` **0 Errors / 0 Blocking**"
+            echo ""
+            echo "\`\`\`"
+            cat "$RUNNER_TEMP/asc_validate_table.txt"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup Keychain, Credentials & Private Workspace
         if: always()

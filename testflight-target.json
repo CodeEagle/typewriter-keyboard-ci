@@ -1,7 +1,7 @@
 {
   "source_ref": "main",
-  "source_sha": "dce31d5bdf6d5bb81a04baea228ef5ff8db95f58",
-  "build_number": "448",
+  "source_sha": "b404e5b5660845306c131038d58720b4d7f149a0",
+  "build_number": "449",
   "sync_pricing_usd": "6.99",
-  "notes": "Build 448 pre-submission release: Quick Action Toolbar 1:1 3D keycap surfaces across all 11 skins, smooth DestinationIn left/right edge-fade without vertical separator, and hardened App Store media capture"
+  "notes": "Build 449 pre-submission release: Native 5-column 9-grid numeric keypad for 5-Stroke & 9-Key Pinyin (zero-displacement in-place return, guaranteed ASCII half-width decimal point), Day Pond accented toolbar contrast polish, and automated ASC 1.0 PREPARE_FOR_SUBMISSION attachment"
 }
