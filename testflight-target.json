@@ -1,7 +1,7 @@
 {
   "source_ref": "main",
-  "source_sha": "c3d39b196b9981cab6df590f1e5ab80111cd6fcd",
-  "build_number": "444",
+  "source_sha": "dce31d5bdf6d5bb81a04baea228ef5ff8db95f58",
+  "build_number": "448",
   "sync_pricing_usd": "6.99",
-  "notes": "Build 444 pre-submission release: default-enabled Programmer Code & CLI lexicon (13 packs), mixed/English code IME upgrades, App/PrivacyInfo.xcprivacy 54BD.1 fix, and 39-locale App Store refresh"
+  "notes": "Build 448 pre-submission release: Quick Action Toolbar 1:1 3D keycap surfaces across all 11 skins, smooth DestinationIn left/right edge-fade without vertical separator, and hardened App Store media capture"
 }
