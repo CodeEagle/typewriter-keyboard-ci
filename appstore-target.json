@@ -1,6 +1,6 @@
 {
-  "source_ref": "main",
-  "source_sha": "c3d39b196b9981cab6df590f1e5ab80111cd6fcd",
+  "source_ref": "feat/appstore-v443-full-refresh",
+  "source_sha": "a2a97393f0417154b7563b645ffb7333f731a0ec",
   "sync_asc": true,
   "media_mode": "key-locales"
 }

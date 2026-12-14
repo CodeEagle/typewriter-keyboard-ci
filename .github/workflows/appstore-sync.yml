@@ -313,7 +313,7 @@ jobs:
           export ASC_ISSUER_ID
 
           cd "$RUNNER_TEMP/src"
-          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
 
           VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --state PREPARE_FOR_SUBMISSION --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
           {
@@ -328,7 +328,7 @@ jobs:
             done
             echo "--- asc validate Pre-Submission Check ---"
             asc validate --app 6841386928 --version-id "$VERSION_ID" --platform IOS --output table || true
-          } | tee -a "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" >> "$GITHUB_STEP_SUMMARY"
+          } 2>&1 | tee -a "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish Rendered App Store Assets Bundle to GitHub Release & Artifact
         if: always()
@@ -339,17 +339,49 @@ jobs:
           if [ ! -d "$RUNNER_TEMP/appstore_bundle" ]; then
             exit 0
           fi
-          TAG="appstore-assets-${SHORT_SHA:-latest}"
-          TARBALL="$RUNNER_TEMP/appstore-v443-assets-${SHORT_SHA:-latest}.tar.gz"
-          tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$TARBALL" .
-          shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+          SFX="${SHORT_SHA:-latest}"
+          TAG="appstore-assets-${SFX}"
+          UPLOAD_FILES=()
+
+          if [ -f "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" ]; then
+            REPORT_OUT="$RUNNER_TEMP/asc_live_sync_report-${SFX}.txt"
+            cp "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt" "$REPORT_OUT"
+            UPLOAD_FILES+=("$REPORT_OUT")
+          fi
+          if [ -d "$RUNNER_TEMP/appstore_bundle/screenshots" ]; then
+            T_SHOTS="$RUNNER_TEMP/screenshots-${SFX}.tar.gz"
+            tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$T_SHOTS" screenshots
+            UPLOAD_FILES+=("$T_SHOTS")
+          fi
+          if [ -d "$RUNNER_TEMP/appstore_bundle/previews" ]; then
+            T_PREV="$RUNNER_TEMP/previews-${SFX}.tar.gz"
+            tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$T_PREV" previews
+            UPLOAD_FILES+=("$T_PREV")
+          fi
+          if [ -d "$RUNNER_TEMP/appstore_bundle/web_showcase" ] || [ -d "$RUNNER_TEMP/appstore_bundle/promotional" ]; then
+            T_WEB="$RUNNER_TEMP/web-and-promo-${SFX}.tar.gz"
+            tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$T_WEB" web_showcase promotional
+            UPLOAD_FILES+=("$T_WEB")
+          fi
+          if [ -d "$RUNNER_TEMP/appstore_bundle/raw_v2" ]; then
+            T_RAW="$RUNNER_TEMP/raw-v2-${SFX}.tar.gz"
+            tar -C "$RUNNER_TEMP/appstore_bundle" -czf "$T_RAW" raw_v2
+            UPLOAD_FILES+=("$T_RAW")
+          fi
+
+          if [ "${#UPLOAD_FILES[@]}" -eq 0 ]; then
+            exit 0
+          fi
+          shasum -a 256 "${UPLOAD_FILES[@]}" > "$RUNNER_TEMP/SHA256SUMS-${SFX}.txt"
+          UPLOAD_FILES+=("$RUNNER_TEMP/SHA256SUMS-${SFX}.txt")
+
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
             --prerelease \
             --title "App Store Marketing Assets ($TAG)" \
-            --notes "Public App Store 6.9/6.5 RGB screenshots, App Previews, SelfStudio web showcase & ASC live sync report for ${SHORT_SHA:-latest}." >/dev/null 2>&1 || true
-          gh release upload "$TAG" "$TARBALL" "${TARBALL}.sha256" --repo "${{ github.repository }}" --clobber
-          echo "Published App Store marketing bundle to Release $TAG"
+            --notes "Public App Store 6.9/6.5 RGB screenshots, App Previews, SelfStudio web showcase & ASC live sync report for ${SFX}." >/dev/null 2>&1 || true
+          gh release upload "$TAG" "${UPLOAD_FILES[@]}" --repo "${{ github.repository }}" --clobber
+          echo "Published ${#UPLOAD_FILES[@]} split App Store marketing assets to Release $TAG"
 
       - name: Upload Actions Artifact
         if: always()
