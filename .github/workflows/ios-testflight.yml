@@ -512,10 +512,11 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 brew install asc
           fi
 
-          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" <<'PY'
-          import base64, json, subprocess, sys, time, urllib.error, urllib.request
+          ASC_STEP_ENV="$RUNNER_TEMP/asc_attached.env"
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" "$ASC_STEP_ENV" <<'PY'
+          import base64, json, shlex, subprocess, sys, time, urllib.error, urllib.request
 
-          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env = sys.argv[1:7]
+          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env, step_env = sys.argv[1:8]
           min_build = int(expected_build_str)
 
           def b64u(data: bytes) -> str:
@@ -616,8 +617,15 @@ jobs:
               f.write(f"ASC_VERSION_STRING={ver_str}\n")
               f.write(f"ASC_ATTACHED_BUILD={b_num}\n")
               f.write(f"ASC_ATTACHED_BUILD_ID={b_id}\n")
+          with open(step_env, "w", encoding="utf-8") as sf:
+              sf.write(f"export ASC_VERSION_ID={shlex.quote(str(ver_id))}\n")
+              sf.write(f"export ASC_VERSION_STRING={shlex.quote(str(ver_str))}\n")
+              sf.write(f"export ASC_ATTACHED_BUILD={shlex.quote(str(b_num))}\n")
+              sf.write(f"export ASC_ATTACHED_BUILD_ID={shlex.quote(str(b_id))}\n")
           PY
 
+          source "$ASC_STEP_ENV"
+          rm -f "$ASC_STEP_ENV"
           export ASC_BYPASS_KEYCHAIN=1
           export ASC_PRIVATE_KEY_PATH="$P8_PATH"
           VALIDATE_ARGS=(--app 6841386928 --version-id "$ASC_VERSION_ID" --platform IOS)
