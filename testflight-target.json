@@ -1,7 +1,7 @@
 {
   "source_ref": "main",
-  "source_sha": "6d8e0c938fef0a55760a9fcbd05587a0561cb570",
-  "build_number": "450",
+  "source_sha": "2259124e93347e554ce2f32c58e003889b4a7e98",
+  "build_number": "451",
   "sync_pricing_usd": "6.99",
-  "notes": "Build 450 pre-submission release: Restored 24.0s 5-Act 3D Dark Studio Cinema Film pipeline & fixed 4 keyboard rendering/capture bugs (floating inkrail rail on expanded toolbar, pond 2D/3D double-keycap ghosting, T9 3D knurled drum rounded cradle clip, and independent pure-keyboard plasma spark clips)"
+  "notes": "Build 451 pre-submission release: Press-only Quick Toolbar haptics (zero horizontal drag vibration), remote terminal Shift+Arrow/Return xterm CSI routing for Codex CLI, and full 2D Spacebar Trackpad non-disconnect fix across .appex textWillChange echoes"
 }
