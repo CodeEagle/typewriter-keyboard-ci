@@ -887,7 +887,7 @@ jobs:
     needs: [ios-swiftpm]
     if: ${{ !cancelled() && (github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual)) && (needs.ios-swiftpm.result == 'success' || needs.ios-swiftpm.result == 'skipped') }}
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
@@ -1035,8 +1035,8 @@ jobs:
             done | sort -t'|' -k3 -nr
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          # Keyboard extensions are never launched in CI: statically verify they can reach the shared
-          # aquatic textures and embed no SwiftPM resource bundle whose Bundle.module accessor would trap.
+          # Statically verify keyboard extensions reach shared aquatic textures in TypewriterKit.framework
+          # and embed no duplicate SwiftPM resource bundle before live Simulator .appex launch verification.
           if [ -f Scripts/ios_bundle_layout_check.sh ]; then
             set +e
             bash Scripts/ios_bundle_layout_check.sh "$APP_PATH" > "$RUNNER_TEMP/ios_bundle_layout.txt" 2>&1
@@ -1062,6 +1062,22 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/src"
           bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
+
+      - name: Boot Dark-Theme iOS Simulator, mount real .appex & verify non-dismissing app-switch contrast
+        if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Scripts/ios_appex_dark_switch_verify.sh ]; then
+            mkdir -p "$RUNNER_TEMP/ios_preview/appex_dark_switch"
+            set +e
+            bash Scripts/ios_appex_dark_switch_verify.sh "$RUNNER_TEMP/ios_preview/appex_dark_switch"
+            APPEX_RC=$?
+            set -e
+            echo "APPEX_DARK_SWITCH_RC=$APPEX_RC" >> "$GITHUB_ENV"
+          else
+            echo "APPEX_DARK_SWITCH_RC=0" >> "$GITHUB_ENV"
+          fi
 
       - name: Encrypt iOS visual preview bundle and upload to GitHub Release
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
@@ -1136,10 +1152,40 @@ jobs:
             cat "$REPORT"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/ios_preview/appex_dark_switch/appex_dark_switch_report.md" ]; then
+            cat "$RUNNER_TEMP/ios_preview/appex_dark_switch/appex_dark_switch_report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$RUNNER_TEMP/ios_preview/appex_dark_switch/twk_appex_live_diag.json" ]; then
+            python3 - "$RUNNER_TEMP/ios_preview/appex_dark_switch/twk_appex_live_diag.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          events = json.load(open(sys.argv[1]))
+          key_ev = [e for e in events if e.get("event") in (
+              "viewDidLoad", "viewWillAppear", "viewDidAppear", "didMoveToWindow", "willMoveToWindowNil",
+              "willResignActive", "didEnterBackground", "willEnterForeground", "didBecomeActive",
+              "traitChange_vc", "traitChange_view", "traitChange_window", "traitChange_parent", "traitChange_scene",
+              "textDidChange", "touchesBegan"
+          )]
+          print("\n<details><summary>Live .appex Diagnostic Timeline (" + str(len(events)) + " total events)</summary>\n\n```text")
+          for e in key_ev[-120:]:
+              print(f"seq={e.get('seq')} pid={e.get('pid')} ev={e.get('event')} active={e.get('isHostApplicationActive')} win={e.get('windowClass')}:{e.get('windowStyle')} scene={e.get('windowSceneStyle')} vc={e.get('controllerStyle')} parent={e.get('parentStyle')} view={e.get('viewStyle')} scr={e.get('mainScreenStyle')} kbApp={e.get('cachedKeyboardAppearance')} mode={e.get('appearanceMode')} rawDark={e.get('rawHostPlatterIsDark')} finalDark={e.get('finalHostPlatterIsDark')} hdrDark={e.get('effectiveHeaderSurfaceIsDark')} cands={e.get('candidatesTop5')}")
+          print("```\n</details>\n")
+          PY
+          fi
           PASSED="$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("passed") else "false")' "$REPORT")"
           if [ "$PASSED" != "true" ]; then
             echo "::error::iOS Visual, Functional & Memory Gate FAILED — see visual_comparison_sheet.png in Release ${{ inputs.release_tag }}"
             exit 1
+          fi
+          if [ "${APPEX_DARK_SWITCH_RC:-0}" -ne 0 ]; then
+            echo "::error::Dark-Theme Real .appex Non-Dismissing App-Switch Contrast Gate FAILED (exit ${APPEX_DARK_SWITCH_RC})"
+            exit 1
+          fi
+          if [ -f "$RUNNER_TEMP/ios_preview/appex_dark_switch/appex_dark_switch_report.json" ]; then
+            APPEX_PASSED="$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("passed") else "false")' "$RUNNER_TEMP/ios_preview/appex_dark_switch/appex_dark_switch_report.json")"
+            if [ "$APPEX_PASSED" != "true" ]; then
+              echo "::error::appex_dark_switch_report.json passed != true"
+              exit 1
+            fi
           fi
 
       - name: Cleanup private workspace and previews
