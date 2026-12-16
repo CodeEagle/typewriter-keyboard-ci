@@ -1,8 +1,8 @@
 {
   "source_ref": "main",
-  "source_sha": "824ffda23a9e8d1eccdecafcc4e48720696c2336",
-  "build_number": "470",
+  "source_sha": "84a2e070bda0d4df897825d2a8522e0321939041",
+  "build_number": "472",
   "submit_for_review": true,
   "sync_pricing_usd": "6.99",
-  "notes": "Build 470 App Store 1.0 review replacement: prevent App Switcher .light snapshot poisoning, restore dark platter contrast & 5-stroke lexicon on foreground return without keyboard dismiss, auto-cancel old WAITING_FOR_REVIEW submission after Build 470 VALID & resubmit"
+  "notes": "Build 472 App Store 1.0 review replacement (84a2e070): prevent App Switcher .light snapshot poisoning, restore dark platter contrast & 5-stroke lexicon on foreground return without keyboard dismiss, auto-cancel prior WAITING_FOR_REVIEW submission after Build 472 VALID & resubmit"
 }
