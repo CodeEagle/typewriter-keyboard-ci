@@ -234,7 +234,11 @@ jobs:
 
           # 1. Verify AAB JAR signature & certificate digest
           jarsigner -verify -verbose -certs "$AAB_PATH" > "$RUNNER_TEMP/jarsigner_aab.log"
-          grep -q "jar verified." "$RUNNER_TEMP/jarsigner_aab.log"
+          if ! grep -q "jar verified." "$RUNNER_TEMP/jarsigner_aab.log"; then
+            echo "::error::jarsigner verification failed on $AAB_PATH"
+            tail -n 40 "$RUNNER_TEMP/jarsigner_aab.log"
+            exit 1
+          fi
           AAB_CERT_SHA256="$(keytool -printcert -jarfile "$AAB_PATH" | grep -m1 'SHA256:' | sed 's/.*SHA256://; s/[:[:space:]]//g' | tr 'A-F' 'a-f')"
           if [ "$AAB_CERT_SHA256" != "$EXPECTED_SHA256" ]; then
             echo "::error::AAB certificate SHA-256 mismatch: actual=$AAB_CERT_SHA256 expected=$EXPECTED_SHA256"
@@ -243,12 +247,31 @@ jobs:
 
           # Verify AAB embeds R8 proguard.map + native debug symbols AND runtime arm64 .so preserves 16KB (0x4000) alignment
           AAB_LIST="$(unzip -l "$AAB_PATH")"
-          printf '%s\n' "$AAB_LIST" | grep -q "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
-          printf '%s\n' "$AAB_LIST" | grep -q "base/lib/arm64-v8a/libtypewriter_core.so"
+          if ! printf '%s\n' "$AAB_LIST" | grep -q "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"; then
+            echo "::error::AAB missing BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
+            printf '%s\n' "$AAB_LIST" | grep "BUNDLE-METADATA" || true
+            exit 1
+          fi
+          if ! printf '%s\n' "$AAB_LIST" | grep -q "base/lib/arm64-v8a/libtypewriter_core.so"; then
+            echo "::error::AAB missing base/lib/arm64-v8a/libtypewriter_core.so"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/aab_check"
           unzip -q "$AAB_PATH" "base/lib/arm64-v8a/libtypewriter_core.so" -d "$RUNNER_TEMP/aab_check"
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$NDK_BIN/llvm-readelf" -l "$RUNNER_TEMP/aab_check/base/lib/arm64-v8a/libtypewriter_core.so" | grep "LOAD" | grep -q "0x0000000000004000"
+          AAB_READELF="$("$NDK_BIN/llvm-readelf" -l "$RUNNER_TEMP/aab_check/base/lib/arm64-v8a/libtypewriter_core.so")"
+          python3 - "$AAB_READELF" <<'PY'
+          import sys
+          lines = [ln.strip() for ln in sys.argv[1].splitlines() if ln.strip().startswith("LOAD")]
+          if not lines:
+              raise SystemExit("ERROR: No PT_LOAD segments in AAB base/lib/arm64-v8a/libtypewriter_core.so")
+          for ln in lines:
+              align_hex = ln.split()[-1]
+              align_val = int(align_hex, 16)
+              print(f"AAB arm64-v8a PT_LOAD alignment: {align_hex} ({align_val} bytes)")
+              if align_val < 16384 or (align_val % 16384) != 0:
+                  raise SystemExit(f"ERROR: AAB arm64-v8a PT_LOAD alignment {align_hex} < 16KB!")
+          PY
 
           # 2. Verify universal Release APK v1/v2/v3 signature & zero INTERNET permission
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
