@@ -1,8 +1,8 @@
 {
   "source_ref": "main",
-  "source_sha": "f864be1a0dc7b63bb71ba84368865576a3b46d5c",
-  "build_number": "461",
+  "source_sha": "824ffda23a9e8d1eccdecafcc4e48720696c2336",
+  "build_number": "470",
   "submit_for_review": true,
   "sync_pricing_usd": "6.99",
-  "notes": "Build 461 App Store 1.0 formal submission: unbounded full-screen 2D spacebar trackpad + SpacebarTrackpadShieldGestureRecognizer + Smart ANSI/long-doc vertical scrubbing + 39-locale 468 screenshots & 3 24.0s App Previews"
+  "notes": "Build 470 App Store 1.0 review replacement: prevent App Switcher .light snapshot poisoning, restore dark platter contrast & 5-stroke lexicon on foreground return without keyboard dismiss, auto-cancel old WAITING_FOR_REVIEW submission after Build 470 VALID & resubmit"
 }
