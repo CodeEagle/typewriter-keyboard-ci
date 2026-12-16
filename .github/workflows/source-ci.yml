@@ -6,6 +6,7 @@ on:
     paths-ignore:
       - ".github/workflows/ios-testflight.yml"
       - ".github/workflows/appstore-sync.yml"
+      - ".github/workflows/android-google-play.yml"
       - "testflight-target.json"
       - "appstore-target.json"
   workflow_dispatch:

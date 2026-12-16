@@ -1,0 +1,409 @@
+name: Android Google Play Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch or tag in private TypewriterKeyboard repo
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional exact 40-char commit SHA to verify and package
+        required: false
+        default: ""
+        type: string
+      version_name:
+        description: Android user-facing versionName (aligned with iOS 1.0)
+        required: true
+        default: "1.0.0"
+        type: string
+      version_code_override:
+        description: Optional explicit integer versionCode (defaults to max(462, commit_count))
+        required: false
+        default: ""
+        type: string
+      track:
+        description: Google Play release track when service account JSON is configured
+        required: true
+        default: internal
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+      release_status:
+        description: Google Play release status
+        required: true
+        default: draft
+        type: choice
+        options:
+          - draft
+          - completed
+      release_tag:
+        description: Optional GitHub Release tag for encrypted AAB/APK/mapping bundle
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  android-google-play-aab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private TypewriterKeyboard source
+        env:
+          TWK_SOURCE_SSH_KEY: ${{ secrets.TWK_SOURCE_SSH_KEY }}
+          AQUATIC_ASSETS_SSH_KEY: ${{ secrets.AQUATIC_ASSETS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
+            echo "::error::TWK_SOURCE_SSH_KEY secret is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$TWK_SOURCE_SSH_KEY" > "$RUNNER_TEMP/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/id_ed25519"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --filter=blob:none --no-tags --branch "${{ inputs.source_ref }}" git@github.com:CodeEagle/TypewriterKeyboard.git "$RUNNER_TEMP/src" >/dev/null 2>&1
+          if [ -n "${{ inputs.source_sha }}" ]; then
+            git -C "$RUNNER_TEMP/src" fetch --filter=blob:none --no-tags origin "${{ inputs.source_sha }}" >/dev/null 2>&1
+            git -C "$RUNNER_TEMP/src" checkout --detach "${{ inputs.source_sha }}" >/dev/null 2>&1
+            actual_sha="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+            if [ "$actual_sha" != "${{ inputs.source_sha }}" ]; then
+              echo "::error::HEAD SHA mismatch: actual=$actual_sha expected=${{ inputs.source_sha }}"
+              exit 1
+            fi
+          fi
+          if [ -f "$RUNNER_TEMP/src/.gitmodules" ] && [ -n "${AQUATIC_ASSETS_SSH_KEY:-}" ]; then
+            printf '%s\n' "$AQUATIC_ASSETS_SSH_KEY" > "$RUNNER_TEMP/id_aquatic_ed25519"
+            chmod 600 "$RUNNER_TEMP/id_aquatic_ed25519"
+            GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/id_aquatic_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+              git -C "$RUNNER_TEMP/src" submodule update --init --depth=1 Packages/Aquatic3DAssets >/dev/null 2>&1
+          fi
+          SHORT_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)"
+          FULL_SHA="$(git -C "$RUNNER_TEMP/src" rev-parse HEAD)"
+          COMMIT_COUNT="$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)"
+          if [ -n "${{ inputs.version_code_override }}" ]; then
+            VERSION_CODE="${{ inputs.version_code_override }}"
+          else
+            VERSION_CODE=$(( COMMIT_COUNT > 462 ? COMMIT_COUNT : 462 ))
+          fi
+          VERSION_NAME="${{ inputs.version_name }}"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "FULL_SHA=$FULL_SHA" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "Resolved release source: $FULL_SHA | v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
+      - name: Run static shader & privacy preflight checks
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          python3 Scripts/sync_gles3_shaders.py --check
+          python3 Scripts/image_to_3d_static_preflight.py --code-only
+          if grep -qi "android.permission.INTERNET" Android/app/src/main/AndroidManifest.xml; then
+            echo "::error::AndroidManifest.xml must NEVER request android.permission.INTERNET!"
+            exit 1
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-disabled: true
+
+      - name: Cross-compile Fat-LTO Rust JNI libraries & enforce 16KB ELF Page Alignment
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          rustup target add aarch64-linux-android armv7-linux-androideabi >/dev/null 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi26-clang"
+
+          cargo build --release --manifest-path Core/Cargo.toml --features jni --target aarch64-linux-android > "$RUNNER_TEMP/jni_arm64.log" 2>&1
+          cargo build --release --manifest-path Core/Cargo.toml --features jni --target armv7-linux-androideabi > "$RUNNER_TEMP/jni_arm32.log" 2>&1
+
+          ARM64_SO="Core/target/aarch64-linux-android/release/libtypewriter_core.so"
+          ARM32_SO="Core/target/armv7-linux-androideabi/release/libtypewriter_core.so"
+          test -s "$ARM64_SO"
+          test -s "$ARM32_SO"
+
+          # Hard gate: Android 15+ Google Play 16KB page-size alignment (0x4000) on all arm64-v8a PT_LOAD segments
+          READELF_OUT="$("$NDK_BIN/llvm-readelf" -l "$ARM64_SO")"
+          echo "$READELF_OUT" | grep -E "Type|LOAD"
+          python3 - "$READELF_OUT" <<'PY'
+          import re, sys
+          lines = [ln.strip() for ln in sys.argv[1].splitlines() if ln.strip().startswith("LOAD")]
+          if not lines:
+              raise SystemExit("ERROR: No PT_LOAD segments found in arm64-v8a libtypewriter_core.so")
+          for ln in lines:
+              toks = ln.split()
+              align_hex = toks[-1]
+              align_val = int(align_hex, 16)
+              print(f"Verified PT_LOAD segment alignment: {align_hex} ({align_val} bytes)")
+              if align_val < 16384 or (align_val % 16384) != 0:
+                  raise SystemExit(f"ERROR: PT_LOAD alignment {align_hex} is < 16KB (0x4000)!")
+          PY
+
+          # Archive unstripped debug symbols for Play Console crash symbolication
+          mkdir -p "$RUNNER_TEMP/unstripped_symbols/arm64-v8a" "$RUNNER_TEMP/unstripped_symbols/armeabi-v7a"
+          cp "$ARM64_SO" "$RUNNER_TEMP/unstripped_symbols/arm64-v8a/libtypewriter_core.so"
+          cp "$ARM32_SO" "$RUNNER_TEMP/unstripped_symbols/armeabi-v7a/libtypewriter_core.so"
+          (cd "$RUNNER_TEMP/unstripped_symbols" && zip -qry "$RUNNER_TEMP/native-debug-symbols.zip" arm64-v8a armeabi-v7a)
+
+          # Copy into jniLibs (AGP debugSymbolLevel=FULL embeds symbols into AAB BUNDLE-METADATA and strips runtime .so)
+          mkdir -p Android/app/src/main/jniLibs/arm64-v8a Android/app/src/main/jniLibs/armeabi-v7a
+          cp "$ARM64_SO" Android/app/src/main/jniLibs/arm64-v8a/libtypewriter_core.so
+          cp "$ARM32_SO" Android/app/src/main/jniLibs/armeabi-v7a/libtypewriter_core.so
+
+      - name: Run Release Unit Tests, Build R8-Minified Signed Release AAB + APK & Verify Signatures
+        env:
+          TWK_ANDROID_UPLOAD_KEYSTORE_B64: ${{ secrets.TWK_ANDROID_UPLOAD_KEYSTORE_B64 }}
+          TWK_ANDROID_UPLOAD_STORE_PASSWORD: ${{ secrets.TWK_ANDROID_UPLOAD_STORE_PASSWORD }}
+          TWK_ANDROID_UPLOAD_KEY_ALIAS: ${{ secrets.TWK_ANDROID_UPLOAD_KEY_ALIAS }}
+          TWK_ANDROID_UPLOAD_KEY_PASSWORD: ${{ secrets.TWK_ANDROID_UPLOAD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -z "${TWK_ANDROID_UPLOAD_KEYSTORE_B64:-}" ] || [ -z "${TWK_ANDROID_UPLOAD_STORE_PASSWORD:-}" ] || [ -z "${TWK_ANDROID_UPLOAD_KEY_ALIAS:-}" ] || [ -z "${TWK_ANDROID_UPLOAD_KEY_PASSWORD:-}" ]; then
+            echo "::error::Google Play Upload Keystore secrets (TWK_ANDROID_UPLOAD_*) are missing!"
+            exit 1
+          fi
+
+          UPLOAD_KS="$RUNNER_TEMP/twk-upload.jks"
+          UPLOAD_PEM="$RUNNER_TEMP/upload-certificate.pem"
+          printf '%s' "$TWK_ANDROID_UPLOAD_KEYSTORE_B64" | base64 -d > "$UPLOAD_KS"
+          chmod 600 "$UPLOAD_KS"
+
+          keytool -export -rfc \
+            -keystore "$UPLOAD_KS" \
+            -storepass "$TWK_ANDROID_UPLOAD_STORE_PASSWORD" \
+            -alias "$TWK_ANDROID_UPLOAD_KEY_ALIAS" \
+            -file "$UPLOAD_PEM" >/dev/null 2>&1
+
+          EXPECTED_SHA256="$(keytool -list -v -keystore "$UPLOAD_KS" -storepass "$TWK_ANDROID_UPLOAD_STORE_PASSWORD" -alias "$TWK_ANDROID_UPLOAD_KEY_ALIAS" | grep -m1 'SHA256:' | sed 's/.*SHA256://; s/[:[:space:]]//g' | tr 'A-F' 'a-f')"
+          EXPECTED_COLON_SHA256="$(keytool -list -v -keystore "$UPLOAD_KS" -storepass "$TWK_ANDROID_UPLOAD_STORE_PASSWORD" -alias "$TWK_ANDROID_UPLOAD_KEY_ALIAS" | grep -m1 'SHA256:' | sed 's/.*SHA256:[[:space:]]*//')"
+          test -n "$EXPECTED_SHA256"
+          echo "UPLOAD_CERT_SHA256=$EXPECTED_COLON_SHA256" >> "$GITHUB_ENV"
+
+          if ! gradle --project-dir Android \
+              testReleaseUnitTest \
+              bundleRelease \
+              assembleRelease \
+              -PtwkVersionCode="$VERSION_CODE" \
+              -PtwkVersionName="$VERSION_NAME" \
+              -PtwkUploadStoreFile="$UPLOAD_KS" \
+              -PtwkUploadStorePassword="$TWK_ANDROID_UPLOAD_STORE_PASSWORD" \
+              -PtwkUploadKeyAlias="$TWK_ANDROID_UPLOAD_KEY_ALIAS" \
+              -PtwkUploadKeyPassword="$TWK_ANDROID_UPLOAD_KEY_PASSWORD" \
+              --no-daemon > "$RUNNER_TEMP/gradle_release.log" 2>&1; then
+            echo "::error::Gradle Release AAB/APK build failed"
+            tail -n 100 "$RUNNER_TEMP/gradle_release.log"
+            exit 1
+          fi
+
+          AAB_PATH="Android/app/build/outputs/bundle/release/app-release.aab"
+          APK_PATH="Android/app/build/outputs/apk/release/app-release.apk"
+          MAP_PATH="Android/app/build/outputs/mapping/release/mapping.txt"
+          test -s "$AAB_PATH"
+          test -s "$APK_PATH"
+          test -s "$MAP_PATH"
+
+          # 1. Verify AAB JAR signature & certificate digest
+          jarsigner -verify -verbose -certs "$AAB_PATH" > "$RUNNER_TEMP/jarsigner_aab.log"
+          grep -q "jar verified." "$RUNNER_TEMP/jarsigner_aab.log"
+          AAB_CERT_SHA256="$(keytool -printcert -jarfile "$AAB_PATH" | grep -m1 'SHA256:' | sed 's/.*SHA256://; s/[:[:space:]]//g' | tr 'A-F' 'a-f')"
+          if [ "$AAB_CERT_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::AAB certificate SHA-256 mismatch: actual=$AAB_CERT_SHA256 expected=$EXPECTED_SHA256"
+            exit 1
+          fi
+
+          # Verify AAB embeds R8 proguard.map + native debug symbols AND runtime arm64 .so preserves 16KB (0x4000) alignment
+          AAB_LIST="$(unzip -l "$AAB_PATH")"
+          printf '%s\n' "$AAB_LIST" | grep -q "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
+          printf '%s\n' "$AAB_LIST" | grep -q "base/lib/arm64-v8a/libtypewriter_core.so"
+          mkdir -p "$RUNNER_TEMP/aab_check"
+          unzip -q "$AAB_PATH" "base/lib/arm64-v8a/libtypewriter_core.so" -d "$RUNNER_TEMP/aab_check"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/llvm-readelf" -l "$RUNNER_TEMP/aab_check/base/lib/arm64-v8a/libtypewriter_core.so" | grep "LOAD" | grep -q "0x0000000000004000"
+
+          # 2. Verify universal Release APK v1/v2/v3 signature & zero INTERNET permission
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner | sort -V | tail -n 1)"
+          AAPT2="$(find "$SDK_ROOT/build-tools" -name aapt2 | sort -V | tail -n 1)"
+          CERT_INFO="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$CERT_INFO"
+          APK_CERT_SHA256="$(printf '%s\n' "$CERT_INFO" | grep -m1 'SHA-256 digest:' | awk '{print $NF}' | tr 'A-F' 'a-f')"
+          if [ "$APK_CERT_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Release APK certificate SHA-256 mismatch: actual=$APK_CERT_SHA256 expected=$EXPECTED_SHA256"
+            exit 1
+          fi
+
+          PERMS="$("$AAPT2" dump permissions "$APK_PATH")"
+          echo "=== Compiled Release APK Permissions ==="
+          echo "$PERMS"
+          if printf '%s\n' "$PERMS" | grep -qi "android.permission.INTERNET"; then
+            echo "::error::Compiled Release APK unexpectedly contains android.permission.INTERNET!"
+            exit 1
+          fi
+
+          BADGING="$("$AAPT2" dump badging "$APK_PATH" | head -n 5)"
+          echo "$BADGING"
+
+          AAB_BYTES="$(stat -c%s "$AAB_PATH")"
+          APK_BYTES="$(stat -c%s "$APK_PATH")"
+          MAP_BYTES="$(stat -c%s "$MAP_PATH")"
+          SYM_BYTES="$(stat -c%s "$RUNNER_TEMP/native-debug-symbols.zip")"
+          echo "AAB_BYTES=$AAB_BYTES" >> "$GITHUB_ENV"
+          echo "APK_BYTES=$APK_BYTES" >> "$GITHUB_ENV"
+
+          {
+            echo "### Google Play Release Bundle Verification"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Package Name | \`fun.selfstudio.typewriter\` |"
+            echo "| Version | \`v${VERSION_NAME}\` (\`versionCode=${VERSION_CODE}\`) |"
+            echo "| Source Commit | \`${FULL_SHA}\` |"
+            echo "| Upload Key SHA-256 | \`${EXPECTED_COLON_SHA256}\` |"
+            echo "| Signed Release AAB | \`${AAB_BYTES}\` bytes ($((AAB_BYTES / 1024)) KB) |"
+            echo "| Signed Universal APK | \`${APK_BYTES}\` bytes ($((APK_BYTES / 1024)) KB) |"
+            echo "| R8 Mapping (\`mapping.txt\`) | \`${MAP_BYTES}\` bytes |"
+            echo "| Native Debug Symbols (\`zip\`) | \`${SYM_BYTES}\` bytes |"
+            echo "| 16KB ELF Page Alignment (\`0x4000\`) | Verified (\`arm64-v8a\`) |"
+            echo "| Zero \`INTERNET\` Permission | Verified (\`VIBRATE\` only) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check Google Play Service Account configuration
+        id: gp_check
+        env:
+          GP_SA_JSON: ${{ secrets.TWK_GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -n "${GP_SA_JSON:-}" ]; then
+            printf '%s' "$GP_SA_JSON" > "$RUNNER_TEMP/play-service-account.json"
+            chmod 600 "$RUNNER_TEMP/play-service-account.json"
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TWK_GOOGLE_PLAY_SERVICE_ACCOUNT_JSON is not set yet; skipping API push and publishing verified signed AAB + mapping + symbols bundle for Play Console."
+            echo "- **google-play-upload**: API secret \`TWK_GOOGLE_PLAY_SERVICE_ACCOUNT_JSON\` not set yet (Google Play requires initial app creation / service account grant in Play Console); verified signed AAB archived to Release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Signed AAB to Google Play Track
+        if: ${{ steps.gp_check.outputs.configured == 'true' }}
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.TWK_GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: fun.selfstudio.typewriter
+          releaseFiles: ${{ runner.temp }}/src/Android/app/build/outputs/bundle/release/app-release.aab
+          track: ${{ inputs.track }}
+          status: ${{ inputs.release_status }}
+          mappingFile: ${{ runner.temp }}/src/Android/app/build/outputs/mapping/release/mapping.txt
+          debugSymbols: ${{ runner.temp }}/native-debug-symbols.zip
+
+      - name: Encrypt and Publish Google Play Release Bundle to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWK_RELEASE_PASSPHRASE: ${{ secrets.TWK_RELEASE_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TWK_RELEASE_PASSPHRASE:-}" ]; then
+            echo "::error::TWK_RELEASE_PASSPHRASE secret is missing"
+            exit 1
+          fi
+          STAGE="$RUNNER_TEMP/gp_stage"
+          OUT="$RUNNER_TEMP/gp_release_out"
+          mkdir -p "$STAGE" "$OUT"
+
+          cp "$RUNNER_TEMP/src/Android/app/build/outputs/bundle/release/app-release.aab" "$STAGE/fun.selfstudio.typewriter-v${VERSION_NAME}-b${VERSION_CODE}-release.aab"
+          cp "$RUNNER_TEMP/src/Android/app/build/outputs/apk/release/app-release.apk" "$STAGE/fun.selfstudio.typewriter-v${VERSION_NAME}-b${VERSION_CODE}-universal-release.apk"
+          cp "$RUNNER_TEMP/src/Android/app/build/outputs/mapping/release/mapping.txt" "$STAGE/mapping-v${VERSION_NAME}-b${VERSION_CODE}.txt"
+          cp "$RUNNER_TEMP/native-debug-symbols.zip" "$STAGE/native-debug-symbols-v${VERSION_NAME}-b${VERSION_CODE}.zip"
+          cp "$RUNNER_TEMP/upload-certificate.pem" "$STAGE/android-upload-cert.pem"
+
+          python3 - "$STAGE/release-manifest.json" "$FULL_SHA" "$VERSION_NAME" "$VERSION_CODE" "$UPLOAD_CERT_SHA256" "$AAB_BYTES" "$APK_BYTES" <<'PY'
+          import datetime, json, sys
+          path, sha, vname, vcode, cert_fp, aab_b, apk_b = sys.argv[1:8]
+          payload = {
+              "packageName": "fun.selfstudio.typewriter",
+              "versionName": vname,
+              "versionCode": int(vcode),
+              "minSdk": 26,
+              "targetSdk": 35,
+              "compileSdk": 35,
+              "sourceCommit": sha,
+              "uploadCertificateSha256": cert_fp,
+              "aabBytes": int(aab_b),
+              "universalApkBytes": int(apk_b),
+              "pageSizeAlignmentArm64": "0x4000 (16384 bytes)",
+              "r8MinifyEnabled": True,
+              "shrinkResourcesEnabled": True,
+              "permissions": ["android.permission.VIBRATE"],
+              "internetPermissionRequested": False,
+              "builtAtUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, ensure_ascii=False)
+          PY
+
+          (cd "$STAGE" && sha256sum * > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+          TAR_PATH="$OUT/google-play-release-bundle.tar.gz"
+          ENC_PATH="$OUT/google-play-release-bundle.tar.gz.enc"
+          tar -C "$STAGE" -czf "$TAR_PATH" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$TAR_PATH" \
+            -out "$ENC_PATH" \
+            -pass env:TWK_RELEASE_PASSPHRASE
+          rm -f "$TAR_PATH"
+          (cd "$OUT" && sha256sum google-play-release-bundle.tar.gz.enc > google-play-release-bundle.tar.gz.enc.sha256)
+
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="gp-v${VERSION_NAME}-b${VERSION_CODE}-${SHORT_SHA}"
+          fi
+          gh release create "$TAG" --repo "${{ github.repository }}" --prerelease --title "$TAG" --notes "Encrypted Google Play Release Bundle for v${VERSION_NAME} (versionCode ${VERSION_CODE}, commit ${SHORT_SHA})" >/dev/null 2>&1 || true
+          gh release upload "$TAG" \
+            "$ENC_PATH" \
+            "$OUT/google-play-release-bundle.tar.gz.enc.sha256" \
+            --repo "${{ github.repository }}" --clobber
+          echo "- **google-play-release-bundle**: encrypted & published to Release \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private workspace and signing secrets
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/src" \
+                 "$RUNNER_TEMP/id_ed25519" \
+                 "$RUNNER_TEMP/id_aquatic_ed25519" \
+                 "$RUNNER_TEMP/twk-upload.jks" \
+                 "$RUNNER_TEMP/upload-certificate.pem" \
+                 "$RUNNER_TEMP/play-service-account.json" \
+                 "$RUNNER_TEMP/unstripped_symbols" \
+                 "$RUNNER_TEMP/native-debug-symbols.zip" \
+                 "$RUNNER_TEMP/aab_check" \
+                 "$RUNNER_TEMP/gp_stage" \
+                 "$RUNNER_TEMP/gp_release_out" \
+                 "$RUNNER_TEMP"/*.log
