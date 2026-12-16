@@ -1,7 +1,7 @@
 {
   "source_ref": "main",
-  "source_sha": "9eb3462445fd6839d5da2c232697827723f0bd14",
-  "build_number": "459",
+  "source_sha": "d547871b76e82025b31e17a2e4f16bf3d453804f",
+  "build_number": "460",
   "sync_pricing_usd": "6.99",
-  "notes": "Build 459 App Store 1.0 release: 100% pure in-app simulator showcase & 5-Act App Preview harness, zero legacy 3D/AI assets, borderless Obsidian micro-studio + champagne-gold optical loupe pipeline"
+  "notes": "Build 460 App Store 1.0 release: verified pure in-app simulator showcase & 5-Act App Preview harness (calibrated 2.2x optical loupes, daytime Song Celadon water-melt, 5-column 123 numeric pad, CLI lexicon)"
 }
