@@ -19,14 +19,14 @@ on:
         default: ""
         type: string
       sync_asc:
-        description: "Upload 39-locale metadata, 6.9/6.5 screenshots & App Previews to live App Store Connect (6841386928)"
+        description: "Upload 39-locale metadata, 468 6.9/6.5 screenshots & 3 App Previews to live App Store Connect (6841386928)"
         required: true
         default: true
         type: boolean
       media_mode:
-        description: "ASC media upload scope: key-locales (en-US, zh-Hans, zh-Hant) | primary-only | all-locales"
+        description: "ASC media upload scope: all-locales (39 locales = 468 PNGs + 3 videos) | key-locales | primary-only"
         required: false
-        default: "key-locales"
+        default: "all-locales"
         type: string
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
   appstore-capture-and-sync:
     name: Cloud Xcode 27 6.9"/6.5" Capture, Render & ASC Sync
     runs-on: xcode-27
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - name: Checkout Public CI Repo
         uses: actions/checkout@v4
@@ -91,13 +91,13 @@ jobs:
           TARGET_REF="${INPUT_REF:-}"
           TARGET_SHA="${INPUT_SHA:-}"
           SYNC_ASC_FLAG="${INPUT_SYNC_ASC:-true}"
-          RESOLVED_MEDIA_MODE="${INPUT_MEDIA_MODE:-key-locales}"
+          RESOLVED_MEDIA_MODE="${INPUT_MEDIA_MODE:-all-locales}"
 
           if [ "${EVENT_NAME:-}" != "workflow_dispatch" ] && [ -f "ci-repo/appstore-target.json" ]; then
             TARGET_REF="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("source_ref") or "main")')"
             TARGET_SHA="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("source_sha") or "")')"
             SYNC_ASC_FLAG="$(python3 -c 'import json; print("true" if json.load(open("ci-repo/appstore-target.json")).get("sync_asc", True) else "false")')"
-            RESOLVED_MEDIA_MODE="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("media_mode") or "key-locales")')"
+            RESOLVED_MEDIA_MODE="$(python3 -c 'import json; print(json.load(open("ci-repo/appstore-target.json")).get("media_mode") or "all-locales")')"
           fi
           TARGET_REF="${TARGET_REF:-main}"
 
@@ -134,10 +134,14 @@ jobs:
           echo "RESOLVED_MEDIA_MODE=$RESOLVED_MEDIA_MODE" >> "$GITHUB_ENV"
           echo "Checked out TypewriterKeyboard@${SHORT_SHA} (ref=${TARGET_REF}, build=${RESOLVED_BUILD}, sync_asc=${SYNC_ASC_FLAG}, media_mode=${RESOLVED_MEDIA_MODE})"
 
-      - name: Run Shader Parity Preflight & 39-Locale Metadata Audit
+      - name: Run Shader Parity Preflight, Zero-Residue Gate & 39-Locale Metadata Audit
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
+          if grep -rnE "raw_gen|clip_3d_koi|header_master|search_master|macro_steel|macro_obsidian|macro_celadon|three\.min\.js" AppStore/; then
+            echo "::error::Stage 1 Zero-Residue Gate FAILED: legacy 3D/AI asset references found in AppStore/!"
+            exit 1
+          fi
           python3 Scripts/image_to_3d_stencil.py --self-test
           python3 Scripts/image_to_3d_static_preflight.py --code-only
           python3 Scripts/sync_gles3_shaders.py --check
@@ -218,13 +222,14 @@ jobs:
           cd "$RUNNER_TEMP/src"
           bash AppStore/scripts/capture_raw_v2.sh "$SIM_APP_PATH" "$RUNNER_TEMP/src/AppStore/raw_v2"
 
-      - name: Render 36 RGB Screenshots, 3 Stereo App Previews, Promo Kit & SelfStudio Web Showcase
+      - name: Render 468 RGB Screenshots (39 Locales), 3 Stereo 24.0s App Previews, Promo Kit & SelfStudio Web Showcase
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
           mkdir -p "$RUNNER_TEMP/web_showcase" "$RUNNER_TEMP/appstore_bundle"
           python3 AppStore/scripts/render_screenshots.py
           python3 AppStore/scripts/build_preview_video.py
+          python3 AppStore/scripts/render_creative_assets.py
           python3 AppStore/scripts/render_promo_kit.py
           python3 AppStore/scripts/render_web_showcase.py --out-dir "$RUNNER_TEMP/web_showcase"
 
@@ -242,16 +247,27 @@ jobs:
               "05_plasma_arcs.png",
               "06_offline_craft.png",
           ]
-          for loc in ("en-US", "zh-Hans", "zh-Hant"):
+
+          shot_root = appstore / "screenshots"
+          locale_dirs = sorted(p for p in shot_root.iterdir() if p.is_dir())
+          assert len(locale_dirs) == 39, f"Expected 39 localized screenshot directories, got {len(locale_dirs)}: {[p.name for p in locale_dirs]}"
+
+          total_pngs = 0
+          for loc_dir in locale_dirs:
               for dtype, sz in (("IPHONE_69", (1320, 2868)), ("IPHONE_65", (1284, 2778))):
-                  d = appstore / "screenshots" / loc / dtype
+                  d = loc_dir / dtype
                   names = sorted(p.name for p in d.glob("*.png"))
-                  assert names == expected_shots, f"{loc}/{dtype} mismatch: {names}"
+                  assert names == expected_shots, f"{loc_dir.name}/{dtype} mismatch: {names}"
                   for fn in names:
                       assert "sanctuar" not in fn.lower(), f"Forbidden filename: {fn}"
                       with Image.open(d / fn) as im:
                           assert im.size == sz and im.mode == "RGB", f"{d/fn}: size={im.size} mode={im.mode}"
+                          total_pngs += 1
+          assert total_pngs == 468, f"Expected 468 localized RGB PNGs, got {total_pngs}"
 
+          for loc, tag in (("en-US", "en"), ("zh-Hans", "zh"), ("zh-Hant", "hant")):
+              sheet = appstore / "previews" / f"preview_contact_sheet_{tag}.png"
+              assert sheet.exists(), f"Missing contact sheet: {sheet}"
               mp4s = list((appstore / "previews" / loc).glob("*.mp4"))
               assert len(mp4s) == 1, f"Expected 1 MP4 in previews/{loc}, got {mp4s}"
               probe = json.loads(
@@ -261,7 +277,7 @@ jobs:
                   )
               )
               dur = float(probe["format"]["duration"])
-              assert 15.0 <= dur <= 30.0, f"{mp4s[0]} duration {dur}s outside Apple 15-30s spec"
+              assert 23.5 <= dur <= 24.5, f"{mp4s[0]} duration {dur}s outside expected 24.0s spec"
               streams = {s["codec_type"]: s for s in probe["streams"]}
               v, a = streams["video"], streams["audio"]
               assert (int(v["width"]), int(v["height"])) == (886, 1920), f"Bad video dims: {v}"
@@ -274,18 +290,20 @@ jobs:
           with Image.open(web_dir / "icon.png") as im:
               assert im.size == (512, 512) and im.mode == "RGB"
 
-          print("ALL 36 RGB Screenshots + 3 Stereo App Previews + 5 SelfStudio Web PNGs PASSED Apple Spec Gate!")
+          print("ALL 468 RGB Screenshots (39 Locales) + 3 Stereo 24.0s App Previews + 3 Contact Sheets + 5 SelfStudio Web PNGs PASSED Apple Spec Gate!")
           PY
 
-          mkdir -p "$RUNNER_TEMP/appstore_bundle/raw_v2"
+          mkdir -p "$RUNNER_TEMP/appstore_bundle/raw_v2" "$RUNNER_TEMP/appstore_bundle/cinema_assets"
           cp -R "$RUNNER_TEMP/src/AppStore/screenshots" "$RUNNER_TEMP/appstore_bundle/screenshots"
           cp -R "$RUNNER_TEMP/src/AppStore/previews" "$RUNNER_TEMP/appstore_bundle/previews"
           cp -R "$RUNNER_TEMP/src/AppStore/promotional" "$RUNNER_TEMP/appstore_bundle/promotional"
           cp -R "$RUNNER_TEMP/web_showcase" "$RUNNER_TEMP/appstore_bundle/web_showcase"
           cp "$RUNNER_TEMP/src/AppStore/raw_v2"/raw_v2_*.png "$RUNNER_TEMP/appstore_bundle/raw_v2/"
           cp "$RUNNER_TEMP/src/AppStore/raw_v2"/*.json "$RUNNER_TEMP/appstore_bundle/raw_v2/"
+          cp "$RUNNER_TEMP/src/AppStore/cinema_film/assets"/clip_act*.mp4 "$RUNNER_TEMP/appstore_bundle/cinema_assets/" || true
+          cp "$RUNNER_TEMP/src/AppStore/cinema_film/assets"/*.json "$RUNNER_TEMP/appstore_bundle/cinema_assets/" || true
 
-      - name: Sync 39 Locales, Localized Screenshots & App Previews to Live App Store Connect (6841386928)
+      - name: Sync 39 Locales, 468 Localized Screenshots & 3 App Previews to Live App Store Connect (6841386928)
         if: ${{ env.SYNC_ASC_FLAG == 'true' }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -313,7 +331,7 @@ jobs:
           export ASC_ISSUER_ID
 
           cd "$RUNNER_TEMP/src"
-          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" MIN_ATTACH_BUILD=459 ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
 
           VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --state PREPARE_FOR_SUBMISSION --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
           {
@@ -379,7 +397,7 @@ jobs:
             --repo "${{ github.repository }}" \
             --prerelease \
             --title "App Store Marketing Assets ($TAG)" \
-            --notes "Public App Store 6.9/6.5 RGB screenshots, App Previews, SelfStudio web showcase & ASC live sync report for ${SFX}." >/dev/null 2>&1 || true
+            --notes "Public App Store 468 6.9/6.5 RGB screenshots (39 locales), 3 24.0s Pure In-App App Previews, SelfStudio web showcase & ASC live sync report for ${SFX} (Build 459)." >/dev/null 2>&1 || true
           gh release upload "$TAG" "${UPLOAD_FILES[@]}" --repo "${{ github.repository }}" --clobber
           echo "Published ${#UPLOAD_FILES[@]} split App Store marketing assets to Release $TAG"
 
@@ -387,7 +405,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: appstore-v443-assets-${{ env.SHORT_SHA || github.run_id }}
+          name: appstore-v459-assets-${{ env.SHORT_SHA || github.run_id }}
           path: ${{ runner.temp }}/appstore_bundle
           if-no-files-found: warn
           retention-days: 7

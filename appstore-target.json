@@ -1,6 +1,6 @@
 {
   "source_ref": "main",
-  "source_sha": "2ddf702742366034bf094d4ad087d33040eeed32",
+  "source_sha": "9eb3462445fd6839d5da2c232697827723f0bd14",
   "sync_asc": true,
-  "media_mode": "key-locales"
+  "media_mode": "all-locales"
 }
