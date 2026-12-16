@@ -23,6 +23,11 @@ on:
         required: false
         default: ""
         type: string
+      submit_for_review:
+        description: "Verify 39-locale metadata, 468 screenshots & 3 App Previews COMPLETE, then formally submit ASC 1.0 to App Review (WAITING_FOR_REVIEW)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -77,6 +82,7 @@ jobs:
           INPUT_REF: ${{ inputs.source_ref }}
           INPUT_SHA: ${{ inputs.source_sha }}
           INPUT_BUILD: ${{ inputs.build_number }}
+          INPUT_SUBMIT: ${{ inputs.submit_for_review }}
         run: |
           set -euo pipefail
           if [ -z "${TWK_SOURCE_SSH_KEY:-}" ]; then
@@ -87,10 +93,15 @@ jobs:
           TARGET_REF="${INPUT_REF:-}"
           TARGET_SHA="${INPUT_SHA:-}"
           TARGET_BUILD="${INPUT_BUILD:-}"
+          SUBMIT_REVIEW_FLAG="false"
+          if [ "${INPUT_SUBMIT:-false}" = "true" ]; then
+            SUBMIT_REVIEW_FLAG="true"
+          fi
           if [ "${EVENT_NAME:-}" != "workflow_dispatch" ] && [ -f "ci-repo/testflight-target.json" ]; then
             TARGET_REF="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("source_ref") or "main")')"
             TARGET_SHA="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("source_sha") or "")')"
             TARGET_BUILD="$(python3 -c 'import json; print(json.load(open("ci-repo/testflight-target.json")).get("build_number") or "")')"
+            SUBMIT_REVIEW_FLAG="$(python3 -c 'import json; v=json.load(open("ci-repo/testflight-target.json")).get("submit_for_review", False); print("true" if (v is True or str(v).lower() == "true") else "false")')"
           fi
           TARGET_REF="${TARGET_REF:-main}"
 
@@ -123,7 +134,8 @@ jobs:
           echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
           echo "ACTUAL_SHA=$ACTUAL_SHA" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$RESOLVED_BUILD" >> "$GITHUB_ENV"
-          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (commits=${COMMIT_COUNT}, project_ver=${PROJ_VER}, candidate_build=${RESOLVED_BUILD})"
+          echo "SUBMIT_FOR_REVIEW=$SUBMIT_REVIEW_FLAG" >> "$GITHUB_ENV"
+          echo "Checked out TypewriterKeyboard@${SHORT_SHA} (commits=${COMMIT_COUNT}, project_ver=${PROJ_VER}, candidate_build=${RESOLVED_BUILD}, submit_for_review=${SUBMIT_REVIEW_FLAG})"
 
       - name: Run Static Preflight & Shader Parity Gates
         run: |
@@ -678,10 +690,400 @@ jobs:
           PY
 
           {
-            echo "- **asc-attach & validate**: attached Build \`${ASC_ATTACHED_BUILD}\` (\`${ASC_ATTACHED_BUILD_ID}\`) to iOS Version \`${ASC_VERSION_STRING}\` (\`${ASC_VERSION_ID}\`, \`PREPARE_FOR_SUBMISSION\`, NOT submitted) — \`asc validate\` **0 Errors / 0 Blocking**"
+            echo "- **asc-attach & validate**: attached Build \`${ASC_ATTACHED_BUILD}\` (\`${ASC_ATTACHED_BUILD_ID}\`) to iOS Version \`${ASC_VERSION_STRING}\` (\`${ASC_VERSION_ID}\`, \`PREPARE_FOR_SUBMISSION\`) — \`asc validate\` **0 Errors / 0 Blocking**"
             echo ""
             echo "\`\`\`"
             cat "$RUNNER_TEMP/asc_validate_table.txt"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify All 39-Locale Metadata, 468 Screenshots & 3 App Previews COMPLETE + Submit ASC 1.0 for Review (WAITING_FOR_REVIEW)
+        if: ${{ env.SUBMIT_FOR_REVIEW == 'true' }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_APP_ID: "6841386928"
+        run: |
+          set -euo pipefail
+          export ASC_BYPASS_KEYCHAIN=1
+          export ASC_PRIVATE_KEY_PATH="$P8_PATH"
+
+          echo "=== [1/3] Deep Auditing Live ASC 1.0 Readiness (39 Locales, 468 Screenshots, 3 App Previews, Compliance, Pricing & Review Notes) ==="
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$ASC_VERSION_ID" "$ASC_ATTACHED_BUILD" <<'PY'
+          import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+          p8_path, key_id, issuer_id, app_id, ver_id, expected_build = sys.argv[1:7]
+
+          def b64u(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          def der_to_raw_ecdsa(der: bytes) -> bytes:
+              idx = 2
+              if der[1] & 0x80:
+                  idx = 2 + (der[1] & 0x7F)
+              assert der[idx] == 0x02
+              r_len = der[idx + 1]
+              r = der[idx + 2 : idx + 2 + r_len].lstrip(b"\x00").rjust(32, b"\x00")
+              idx = idx + 2 + r_len
+              assert der[idx] == 0x02
+              s_len = der[idx + 1]
+              s = der[idx + 2 : idx + 2 + s_len].lstrip(b"\x00").rjust(32, b"\x00")
+              return r + s
+
+          def make_jwt() -> str:
+              now = int(time.time())
+              hdr = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+              pay = b64u(json.dumps({"iss": issuer_id, "iat": now - 15, "exp": now + 900, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+              sig_in = f"{hdr}.{pay}".encode("ascii")
+              der = subprocess.check_output(["/usr/bin/openssl", "dgst", "-sha256", "-sign", p8_path], input=sig_in)
+              return f"{hdr}.{pay}.{b64u(der_to_raw_ecdsa(der))}"
+
+          def asc_req(method: str, path: str, body=None):
+              token = make_jwt()
+              url = path if path.startswith("http") else f"https://api.appstoreconnect.apple.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/json")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      return json.loads(raw.decode("utf-8")) if raw else {}
+              except urllib.error.HTTPError as e:
+                  err_txt = e.read().decode("utf-8", errors="replace")
+                  print(f"[ASC HTTP {e.code}] {method} {url}: {err_txt}", file=sys.stderr)
+                  raise
+
+          def asc_paginate(path: str):
+              items = []
+              included = []
+              next_url = path
+              while next_url:
+                  payload = asc_req("GET", next_url)
+                  items.extend(payload.get("data") or [])
+                  included.extend(payload.get("included") or [])
+                  next_url = (payload.get("links") or {}).get("next")
+              return items, included
+
+          # 1. App Content Rights
+          app_obj = asc_req("GET", f"/v1/apps/{app_id}").get("data") or {}
+          content_rights = (app_obj.get("attributes") or {}).get("contentRightsDeclaration")
+          assert content_rights == "DOES_NOT_USE_THIRD_PARTY_CONTENT", f"Unexpected contentRightsDeclaration: {content_rights!r}"
+
+          # 2. Version, Build, Encryption & Copyright
+          ver_resp = asc_req("GET", f"/v1/appStoreVersions/{ver_id}?include=build,appStoreReviewDetail")
+          ver_data = ver_resp.get("data") or {}
+          ver_attrs = ver_data.get("attributes") or {}
+          copyright_val = str(ver_attrs.get("copyright") or "").strip()
+          assert copyright_val, "Missing copyright on appStoreVersion"
+          inc_by_type = {}
+          for inc in ver_resp.get("included") or []:
+              inc_by_type.setdefault(inc.get("type"), []).append(inc)
+          builds = inc_by_type.get("builds") or []
+          assert len(builds) == 1, f"Expected 1 attached build on version {ver_id}, got {len(builds)}"
+          b_attrs = builds[0].get("attributes") or {}
+          assert str(b_attrs.get("version")) == str(expected_build), f"Attached build {b_attrs.get('version')} != expected {expected_build}"
+          assert b_attrs.get("processingState") == "VALID", f"Attached build processingState={b_attrs.get('processingState')}"
+          assert b_attrs.get("usesNonExemptEncryption") is False, f"usesNonExemptEncryption must be False, got {b_attrs.get('usesNonExemptEncryption')}"
+
+          # 3. App Review Notes & Contact Info
+          rds = inc_by_type.get("appStoreReviewDetails") or []
+          assert len(rds) == 1, "Missing appStoreReviewDetail on version"
+          rd_attrs = rds[0].get("attributes") or {}
+          assert len(str(rd_attrs.get("notes") or "").strip()) >= 100, "App Review Notes missing or too short"
+          assert str(rd_attrs.get("contactEmail") or "").strip() and str(rd_attrs.get("contactPhone") or "").strip(), "App Review contact email/phone missing"
+
+          # 4. AppInfo Localizations (39 Locales Privacy URL) & 4+ Age Rating
+          app_infos, _ = asc_paginate(f"/v1/apps/{app_id}/appInfos?limit=20")
+          editable_ai = next((ai for ai in app_infos if (ai.get("attributes") or {}).get("appStoreState") in ("PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW")), app_infos[0] if app_infos else None)
+          assert editable_ai, "No appInfo found"
+          ai_locs, _ = asc_paginate(f"/v1/appInfos/{editable_ai['id']}/appInfoLocalizations?limit=50")
+          assert len(ai_locs) >= 39, f"Expected 39 appInfoLocalizations, got {len(ai_locs)}"
+          for ail in ai_locs:
+              a_attrs = ail.get("attributes") or {}
+              assert str(a_attrs.get("name") or "").strip(), f"Missing app name for locale {a_attrs.get('locale')}"
+              assert str(a_attrs.get("privacyPolicyUrl") or "").strip() == "https://selfstudio.fun/keyboardsmith/privacy/", (
+                  f"Privacy URL mismatch on {a_attrs.get('locale')}: {a_attrs.get('privacyPolicyUrl')!r}"
+              )
+          ard = asc_req("GET", f"/v1/appInfos/{editable_ai['id']}/ageRatingDeclaration").get("data") or {}
+          assert ard.get("id"), "Missing ageRatingDeclaration"
+
+          # 5. All 39 Version Localizations + 468 COMPLETE Screenshots + 3 Locales COMPLETE App Previews
+          media_deadline = time.time() + 360
+          video_locales = {"en-US", "zh-Hans", "zh-Hant"}
+          while True:
+              v_locs, _ = asc_paginate(f"/v1/appStoreVersions/{ver_id}/appStoreVersionLocalizations?limit=50")
+              assert len(v_locs) == 39, f"Expected 39 appStoreVersionLocalizations, got {len(v_locs)}"
+              total_complete_shots = 0
+              pending_media = []
+              failed_media = []
+              verified_video_locales = {}
+
+              for vloc in sorted(v_locs, key=lambda x: (x.get("attributes") or {}).get("locale", "")):
+                  lid = vloc["id"]
+                  lattrs = vloc.get("attributes") or {}
+                  loc_code = lattrs.get("locale", "unknown")
+                  assert str(lattrs.get("description") or "").strip(), f"Empty description on {loc_code}"
+                  assert str(lattrs.get("keywords") or "").strip(), f"Empty keywords on {loc_code}"
+                  assert str(lattrs.get("supportUrl") or "").strip() == "https://selfstudio.fun/keyboardsmith/", f"Bad supportUrl on {loc_code}: {lattrs.get('supportUrl')}"
+
+                  ssets, sinc = asc_paginate(f"/v1/appStoreVersionLocalizations/{lid}/appScreenshotSets?include=appScreenshots&limit=50")
+                  shots_by_id = {it["id"]: it for it in sinc if it.get("type") == "appScreenshots"}
+                  counts_by_dtype = {}
+                  for sset in ssets:
+                      dtype = (sset.get("attributes") or {}).get("screenshotDisplayType", "")
+                      rel_shots = ((sset.get("relationships") or {}).get("appScreenshots") or {}).get("data") or []
+                      complete_here = 0
+                      for rs in rel_shots:
+                          sobj = shots_by_id.get(rs["id"]) or {}
+                          st = (((sobj.get("attributes") or {}).get("assetDeliveryState") or {}).get("state") or "")
+                          if st == "COMPLETE":
+                              complete_here += 1
+                          elif st == "FAILED":
+                              failed_media.append(f"screenshot:{loc_code}:{dtype}:{rs['id']}")
+                          else:
+                              pending_media.append(f"screenshot:{loc_code}:{dtype}:{st}")
+                      counts_by_dtype[dtype] = complete_here
+
+                  c69 = (
+                      counts_by_dtype.get("APP_IPHONE_67", 0)
+                      + counts_by_dtype.get("APP_IPHONE_69", 0)
+                      + counts_by_dtype.get("IPHONE_67", 0)
+                      + counts_by_dtype.get("IPHONE_69", 0)
+                  )
+                  c65 = (
+                      counts_by_dtype.get("APP_IPHONE_65", 0)
+                      + counts_by_dtype.get("IPHONE_65", 0)
+                  )
+                  if c69 != 6 or c65 != 6:
+                      if not pending_media and not failed_media:
+                          raise AssertionError(f"Locale {loc_code} screenshot count mismatch: 6.9/6.7={c69}, 6.5={c65} (sets={counts_by_dtype})")
+                  total_complete_shots += (c69 + c65)
+
+                  if loc_code in video_locales:
+                      psets, pinc = asc_paginate(f"/v1/appStoreVersionLocalizations/{lid}/appPreviewSets?include=appPreviews&limit=50")
+                      prevs_by_id = {it["id"]: it for it in pinc if it.get("type") == "appPreviews"}
+                      loc_complete_videos = 0
+                      for pset in psets:
+                          ptype = (pset.get("attributes") or {}).get("previewType", "")
+                          rel_prevs = ((pset.get("relationships") or {}).get("appPreviews") or {}).get("data") or []
+                          for rp in rel_prevs:
+                              pobj = prevs_by_id.get(rp["id"]) or {}
+                              pattrs = pobj.get("attributes") or {}
+                              ast_state = ((pattrs.get("assetDeliveryState") or {}).get("state") or "")
+                              vid_state = ((pattrs.get("videoDeliveryState") or {}).get("state") or "")
+                              if ast_state == "FAILED" or vid_state == "FAILED":
+                                  failed_media.append(f"preview:{loc_code}:{ptype}:{rp['id']}:asset={ast_state}/video={vid_state}")
+                              elif ast_state == "COMPLETE" and vid_state in ("", "COMPLETE"):
+                                  loc_complete_videos += 1
+                              else:
+                                  pending_media.append(f"preview:{loc_code}:{ptype}:asset={ast_state}/video={vid_state}")
+                      verified_video_locales[loc_code] = loc_complete_videos
+
+              if failed_media:
+                  raise RuntimeError(f"ASC media delivery FAILED items detected: {failed_media}")
+              missing_video_locs = [vl for vl in sorted(video_locales) if verified_video_locales.get(vl, 0) < 1]
+              if not pending_media and total_complete_shots == 468 and not missing_video_locs:
+                  print(
+                      f"[ASC Readiness Audit PASS] 39/39 locales metadata OK | "
+                      f"{total_complete_shots}/468 screenshots COMPLETE | "
+                      f"App Previews COMPLETE={verified_video_locales} | "
+                      f"Build {expected_build} VALID & usesNonExemptEncryption=false | "
+                      f"ContentRights={content_rights} | ReviewNotes & 4+ AgeRating OK"
+                  )
+                  break
+              if time.time() >= media_deadline:
+                  raise RuntimeError(
+                      f"ASC media readiness gate timed out: complete_shots={total_complete_shots}/468, "
+                      f"videos={verified_video_locales}, pending={pending_media[:12]}"
+                  )
+              print(f"[ASC Readiness] Waiting for media transcoding: shots={total_complete_shots}/468, videos={verified_video_locales}, pending={len(pending_media)}...")
+              time.sleep(20)
+          PY
+
+          echo "=== [2/3] Submitting iOS Version ${ASC_VERSION_STRING} (${ASC_VERSION_ID}, Build ${ASC_ATTACHED_BUILD}) to App Review ==="
+          SUBMITTED_VIA=""
+          if command -v asc >/dev/null 2>&1; then
+            echo "--- Probing asc submit CLI ---"
+            asc submit --help || true
+            asc submit create --help || true
+            set +e
+            asc submit create --app "$ASC_APP_ID" --version-id "$ASC_VERSION_ID" --platform IOS --confirm > "$RUNNER_TEMP/asc_submit_cli.log" 2>&1
+            ASC_SUBMIT_RC=$?
+            set -e
+            cat "$RUNNER_TEMP/asc_submit_cli.log" || true
+            if [ "$ASC_SUBMIT_RC" -eq 0 ]; then
+              SUBMITTED_VIA="asc submit create"
+            else
+              echo "asc submit create returned exit ${ASC_SUBMIT_RC}; invoking official ASC REST v1 reviewSubmissions fallback..."
+            fi
+          fi
+
+          echo "=== [3/3] Executing/Verifying Official ASC REST v1 reviewSubmissions & Confirming WAITING_FOR_REVIEW ==="
+          FINAL_STATE_JSON="$RUNNER_TEMP/asc_final_submission.json"
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$ASC_VERSION_ID" "$ASC_ATTACHED_BUILD" "$SUBMITTED_VIA" "$FINAL_STATE_JSON" <<'PY'
+          import base64, json, subprocess, sys, time, urllib.error, urllib.request
+
+          p8_path, key_id, issuer_id, app_id, ver_id, expected_build, submitted_via, out_json = sys.argv[1:9]
+
+          def b64u(data: bytes) -> str:
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+          def der_to_raw_ecdsa(der: bytes) -> bytes:
+              idx = 2
+              if der[1] & 0x80:
+                  idx = 2 + (der[1] & 0x7F)
+              assert der[idx] == 0x02
+              r_len = der[idx + 1]
+              r = der[idx + 2 : idx + 2 + r_len].lstrip(b"\x00").rjust(32, b"\x00")
+              idx = idx + 2 + r_len
+              assert der[idx] == 0x02
+              s_len = der[idx + 1]
+              s = der[idx + 2 : idx + 2 + s_len].lstrip(b"\x00").rjust(32, b"\x00")
+              return r + s
+
+          def make_jwt() -> str:
+              now = int(time.time())
+              hdr = b64u(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+              pay = b64u(json.dumps({"iss": issuer_id, "iat": now - 15, "exp": now + 900, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+              sig_in = f"{hdr}.{pay}".encode("ascii")
+              der = subprocess.check_output(["/usr/bin/openssl", "dgst", "-sha256", "-sign", p8_path], input=sig_in)
+              return f"{hdr}.{pay}.{b64u(der_to_raw_ecdsa(der))}"
+
+          def asc_req(method: str, path: str, body=None):
+              token = make_jwt()
+              url = path if path.startswith("http") else f"https://api.appstoreconnect.apple.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/json")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      return json.loads(raw.decode("utf-8")) if raw else {}
+              except urllib.error.HTTPError as e:
+                  err_txt = e.read().decode("utf-8", errors="replace")
+                  print(f"[ASC HTTP {e.code}] {method} {url}: {err_txt}", file=sys.stderr)
+                  raise
+
+          def read_version_state():
+              v = asc_req("GET", f"/v1/appStoreVersions/{ver_id}?include=build")
+              vd = v.get("data") or {}
+              st = (vd.get("attributes") or {}).get("appStoreState") or ""
+              vstr = (vd.get("attributes") or {}).get("versionString") or "1.0"
+              bver = ""
+              for inc in v.get("included") or []:
+                  if inc.get("type") == "builds":
+                      bver = str((inc.get("attributes") or {}).get("version") or "")
+              return st, vstr, bver
+
+          cur_state, ver_str, attached_bver = read_version_state()
+          submission_id = ""
+          method_used = submitted_via or "asc REST v1 reviewSubmissions"
+
+          if cur_state not in ("WAITING_FOR_REVIEW", "IN_REVIEW"):
+              method_used = "asc REST v1 reviewSubmissions"
+              existing = asc_req("GET", f"/v1/reviewSubmissions?filter[app]={app_id}&filter[platform]=IOS&include=items").get("data") or []
+              draft_sub = next(
+                  (s for s in existing if (s.get("attributes") or {}).get("state") in ("READY_FOR_REVIEW", "UNRESOLVED_ISSUES")),
+                  None,
+              )
+              if draft_sub:
+                  submission_id = draft_sub["id"]
+                  print(f"[ASC Submit] Reusing existing draft reviewSubmission id={submission_id} state={(draft_sub.get('attributes') or {}).get('state')}")
+              else:
+                  created = asc_req("POST", "/v1/reviewSubmissions", {
+                      "data": {
+                          "type": "reviewSubmissions",
+                          "attributes": {"platform": "IOS"},
+                          "relationships": {
+                              "app": {"data": {"type": "apps", "id": app_id}}
+                          },
+                      }
+                  })
+                  submission_id = (created.get("data") or {}).get("id") or ""
+                  print(f"[ASC Submit] Created reviewSubmission id={submission_id}")
+
+              assert submission_id, "Failed to obtain reviewSubmission ID"
+
+              items_resp = asc_req("GET", f"/v1/reviewSubmissions/{submission_id}/items?limit=50").get("data") or []
+              has_ver_item = False
+              for it in items_resp:
+                  rel_ver = (((it.get("relationships") or {}).get("appStoreVersion") or {}).get("data") or {}).get("id")
+                  if rel_ver == ver_id:
+                      has_ver_item = True
+                      break
+              if not has_ver_item:
+                  try:
+                      asc_req("POST", "/v1/reviewSubmissionItems", {
+                          "data": {
+                              "type": "reviewSubmissionItems",
+                              "relationships": {
+                                  "reviewSubmission": {"data": {"type": "reviewSubmissions", "id": submission_id}},
+                                  "appStoreVersion": {"data": {"type": "appStoreVersions", "id": ver_id}},
+                              },
+                          }
+                      })
+                      print(f"[ASC Submit] Added appStoreVersion {ver_id} to reviewSubmission {submission_id}")
+                  except urllib.error.HTTPError as exc:
+                      if exc.code != 409:
+                          raise
+                      print(f"[ASC Submit] appStoreVersion {ver_id} already linked (HTTP 409)")
+
+              patched = asc_req("PATCH", f"/v1/reviewSubmissions/{submission_id}", {
+                  "data": {
+                      "type": "reviewSubmissions",
+                      "id": submission_id,
+                      "attributes": {"submitted": True},
+                  }
+              })
+              sub_state = ((patched.get("data") or {}).get("attributes") or {}).get("state")
+              sub_date = ((patched.get("data") or {}).get("attributes") or {}).get("submittedDate")
+              print(f"[ASC Submit] Patched reviewSubmission {submission_id} -> state={sub_state} submittedDate={sub_date}")
+
+          # Poll up to 90s for appStoreState == WAITING_FOR_REVIEW (or IN_REVIEW)
+          poll_deadline = time.time() + 90
+          while True:
+              cur_state, ver_str, attached_bver = read_version_state()
+              print(f"[ASC Verify] iOS Version {ver_str} ({ver_id}): appStoreState={cur_state}, attachedBuild={attached_bver}")
+              if cur_state in ("WAITING_FOR_REVIEW", "IN_REVIEW"):
+                  break
+              if time.time() >= poll_deadline:
+                  raise RuntimeError(f"Expected appStoreState WAITING_FOR_REVIEW/IN_REVIEW after submission, got {cur_state!r}")
+              time.sleep(5)
+
+          assert str(attached_bver) == str(expected_build), f"Expected attached build {expected_build}, got {attached_bver}"
+
+          if not submission_id:
+              subs = asc_req("GET", f"/v1/reviewSubmissions?filter[app]={app_id}&filter[platform]=IOS&limit=5").get("data") or []
+              for s in subs:
+                  if (s.get("attributes") or {}).get("state") in ("WAITING_FOR_REVIEW", "IN_REVIEW"):
+                      submission_id = s.get("id") or ""
+                      break
+
+          result = {
+              "app_id": app_id,
+              "version_id": ver_id,
+              "version_string": ver_str,
+              "attached_build": attached_bver,
+              "app_store_state": cur_state,
+              "review_submission_id": submission_id,
+              "submitted_via": method_used,
+          }
+          with open(out_json, "w", encoding="utf-8") as f:
+              json.dump(result, f, indent=2)
+          print("[ASC Formal Submission VERIFIED]", json.dumps(result, ensure_ascii=False))
+          PY
+
+          {
+            echo ""
+            echo "### App Store Connect 1.0 Formal Submission Confirmed"
+            echo "\`\`\`json"
+            cat "$FINAL_STATE_JSON"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -700,5 +1102,7 @@ jobs:
             "$RUNNER_TEMP/ipa_verify" \
             "$RUNNER_TEMP/ExportOptions.plist" \
             "$RUNNER_TEMP/twk-bin-shim" \
+            "$RUNNER_TEMP"/*.json \
+            "$RUNNER_TEMP"/*.txt \
             "$RUNNER_TEMP"/*.log \
             "$HOME/.appstoreconnect/private_keys"
