@@ -980,29 +980,40 @@ jobs:
             fi
             xcodegen generate
           fi
-          mkdir -p "$RUNNER_TEMP/ios_sim_build" "$RUNNER_TEMP/ios_preview"
+          mkdir -p "$RUNNER_TEMP/ios_sim_dd" "$RUNNER_TEMP/ios_preview"
+          BUILD_SCHEME="TypewriterKeyboardApp"
+          BUILD_ACTION="build"
+          if [ -f Scripts/ios_appex_dark_switch_verify.sh ]; then
+            BUILD_SCHEME="TypewriterKeyboardIMEParityUITests"
+            BUILD_ACTION="build-for-testing"
+          fi
           if ! xcodebuild -project TypewriterKeyboard.xcodeproj \
-              -scheme TypewriterKeyboardApp \
+              -scheme "$BUILD_SCHEME" \
               -configuration Debug \
               -sdk iphonesimulator \
               -destination 'generic/platform=iOS Simulator' \
-              CODE_SIGNING_ALLOWED=NO \
+              -derivedDataPath "$RUNNER_TEMP/ios_sim_dd" \
+              ENABLE_TESTABILITY=YES \
+              CODE_SIGNING_ALLOWED=YES \
               CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ios_sim_build" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="-" \
+              DEVELOPMENT_TEAM="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
               CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-              build > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
+              "$BUILD_ACTION" > "$RUNNER_TEMP/xcode_sim.log" 2>&1; then
             echo "::error::xcodebuild iphonesimulator failed (source $SHORT_SHA)"
             echo "- **ios-visual-verify**: simulator build failed at source \`$SHORT_SHA\` (compiler errors are in the job log)" >> "$GITHUB_STEP_SUMMARY"
             grep -E "(error:|BUILD FAILED)" "$RUNNER_TEMP/xcode_sim.log" | head -n 60 || tail -n 40 "$RUNNER_TEMP/xcode_sim.log"
             exit 1
           fi
-          APP_PATH="$(find "$RUNNER_TEMP/ios_sim_build" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+          APP_PATH="$(find "$RUNNER_TEMP/ios_sim_dd/Build/Products" -maxdepth 3 -name 'TypewriterKeyboardApp.app' -type d | head -n 1)"
           if [ -z "$APP_PATH" ]; then
-            echo "::error::Built simulator .app bundle not found"
+            echo "::error::Built simulator TypewriterKeyboardApp.app bundle not found"
             exit 1
           fi
           echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          echo "SIM_DERIVED_DATA=$RUNNER_TEMP/ios_sim_dd" >> "$GITHUB_ENV"
           # Bundle footprint (sizes only) so asset-weight changes are comparable run to run.
           {
             echo "### iOS simulator bundle footprint"
@@ -1071,7 +1082,7 @@ jobs:
           if [ -f Scripts/ios_appex_dark_switch_verify.sh ]; then
             mkdir -p "$RUNNER_TEMP/ios_preview/appex_dark_switch"
             set +e
-            bash Scripts/ios_appex_dark_switch_verify.sh "$RUNNER_TEMP/ios_preview/appex_dark_switch"
+            bash Scripts/ios_appex_dark_switch_verify.sh "$RUNNER_TEMP/ios_preview/appex_dark_switch" "$SIM_DERIVED_DATA"
             APPEX_RC=$?
             set -e
             echo "APPEX_DARK_SWITCH_RC=$APPEX_RC" >> "$GITHUB_ENV"
