@@ -384,7 +384,7 @@ jobs:
           echo "- **ios-swiftpm (encrypted IPA release)**: published to $TAG (Build $BUILD_NUMBER)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Archive and upload iOS build to TestFlight
-        if: ${{ (github.event_name == 'push' && github.ref_name == 'main') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_testflight }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -883,7 +883,8 @@ jobs:
           rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/id_ed25519" "$RUNNER_TEMP/ios_build" "$RUNNER_TEMP/ipa_stage" "$RUNNER_TEMP/release_out" "$RUNNER_TEMP/TypewriterKeyboard.xcarchive" "$RUNNER_TEMP/tf_export" "$RUNNER_TEMP/tf_unzip" "$RUNNER_TEMP/ExportOptions.plist" "$RUNNER_TEMP/twk-bin-shim" "$RUNNER_TEMP/twk-ios-dev.p12" "$RUNNER_TEMP/AppleWWDRCAG3.cer" "$RUNNER_TEMP"/*.log "$HOME/.appstoreconnect/private_keys"
 
   ios-visual-verify:
-    if: ${{ github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual) }}
+    needs: [ios-swiftpm]
+    if: ${{ !cancelled() && (github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual)) && (needs.ios-swiftpm.result == 'success' || needs.ios-swiftpm.result == 'skipped') }}
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
