@@ -331,7 +331,7 @@ jobs:
           export ASC_ISSUER_ID
 
           cd "$RUNNER_TEMP/src"
-          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" MIN_ATTACH_BUILD=459 ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" MIN_ATTACH_BUILD=460 ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
 
           VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --state PREPARE_FOR_SUBMISSION --output json | python3 -c "import sys,json; d=json.load(sys.stdin).get('data',[]); print(d[0]['id'] if d else '')")"
           {
@@ -397,7 +397,7 @@ jobs:
             --repo "${{ github.repository }}" \
             --prerelease \
             --title "App Store Marketing Assets ($TAG)" \
-            --notes "Public App Store 468 6.9/6.5 RGB screenshots (39 locales), 3 24.0s Pure In-App App Previews, SelfStudio web showcase & ASC live sync report for ${SFX} (Build 459)." >/dev/null 2>&1 || true
+            --notes "Public App Store 468 6.9/6.5 RGB screenshots (39 locales), 3 24.0s Pure In-App App Previews, SelfStudio web showcase & ASC live sync report for ${SFX} (Build 460)." >/dev/null 2>&1 || true
           gh release upload "$TAG" "${UPLOAD_FILES[@]}" --repo "${{ github.repository }}" --clobber
           echo "Published ${#UPLOAD_FILES[@]} split App Store marketing assets to Release $TAG"
 
@@ -405,7 +405,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: appstore-v459-assets-${{ env.SHORT_SHA || github.run_id }}
+          name: appstore-v460-assets-${{ env.SHORT_SHA || github.run_id }}
           path: ${{ runner.temp }}/appstore_bundle
           if-no-files-found: warn
           retention-days: 7
