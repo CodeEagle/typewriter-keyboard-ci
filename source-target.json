@@ -1,0 +1,6 @@
+{
+  "source_ref": "main",
+  "source_sha": "f864be1a0dc7b63bb71ba84368865576a3b46d5c",
+  "build_number": "461",
+  "notes": "Build 461 full 5-platform Source CI gate: unbounded full-screen 2D spacebar trackpad, SpacebarTrackpadShieldGestureRecognizer, Smart ANSI & long-doc vertical cursor scrubbing"
+}
