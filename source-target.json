@@ -1,6 +1,6 @@
 {
   "source_ref": "main",
-  "source_sha": "824ffda23a9e8d1eccdecafcc4e48720696c2336",
+  "source_sha": "64d2085de2220faf2305a00eec4e2247dcc63b68",
   "build_number": "470",
   "notes": "Build 470 full 5-platform Source CI gate: block App Switcher .light snapshot poisoning, restore dark platter contrast & 5-stroke lexicon on foreground return without keyboard dismiss"
 }
