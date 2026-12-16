@@ -1,6 +1,6 @@
 {
   "source_ref": "main",
-  "source_sha": "f864be1a0dc7b63bb71ba84368865576a3b46d5c",
-  "build_number": "461",
-  "notes": "Build 461 full 5-platform Source CI gate: unbounded full-screen 2D spacebar trackpad, SpacebarTrackpadShieldGestureRecognizer, Smart ANSI & long-doc vertical cursor scrubbing"
+  "source_sha": "824ffda23a9e8d1eccdecafcc4e48720696c2336",
+  "build_number": "470",
+  "notes": "Build 470 full 5-platform Source CI gate: block App Switcher .light snapshot poisoning, restore dark platter contrast & 5-stroke lexicon on foreground return without keyboard dismiss"
 }
