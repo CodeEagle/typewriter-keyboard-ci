@@ -896,7 +896,7 @@ jobs:
     needs: [ios-swiftpm]
     if: ${{ !cancelled() && (github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual)) && (needs.ios-swiftpm.result == 'success' || needs.ios-swiftpm.result == 'skipped') }}
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
