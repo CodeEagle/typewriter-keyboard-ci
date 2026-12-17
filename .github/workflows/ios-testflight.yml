@@ -70,6 +70,16 @@ jobs:
           if printf '%s\n' "$METAL_CHECK_OUT" | grep -qi "missing Metal Toolchain" || ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
             echo "MetalToolchain not mounted for $DEVELOPER_DIR; running xcodebuild -downloadComponent MetalToolchain..."
             xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain
+            for _mt_try in $(seq 1 15); do
+              if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+                break
+              fi
+              sleep 2
+              if [ "$_mt_try" -eq 8 ]; then
+                sudo xcodebuild -runFirstLaunch >/dev/null 2>&1 || true
+                xcodebuild -downloadComponent MetalToolchain >/dev/null 2>&1 || true
+              fi
+            done
             xcrun --sdk iphoneos metal --version
           fi
           xcodebuild -version
