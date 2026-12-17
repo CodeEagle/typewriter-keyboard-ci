@@ -29,7 +29,10 @@ jobs:
         run: |
           set -euo pipefail
           sw_vers
-          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i -E '(beta|release_candidate|[_-]rc)' | sort -V | tail -n 1 || true)"
+          if [ -z "$BEST_XCODE" ]; then
+            BEST_XCODE="$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_28*.app /Applications/Xcode_29*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1 || true)"
+          fi
           if [ -z "$BEST_XCODE" ] && [ -d "/Applications/Xcode.app" ]; then
             BEST_XCODE="/Applications/Xcode.app"
           fi
@@ -38,6 +41,12 @@ jobs:
           fi
           export DEVELOPER_DIR="$(xcode-select -p)"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          METAL_CHECK_OUT="$(xcrun --sdk iphoneos metal --version 2>&1 || true)"
+          if printf '%s\n' "$METAL_CHECK_OUT" | grep -qi "missing Metal Toolchain" || ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "MetalToolchain not mounted for $DEVELOPER_DIR; running xcodebuild -downloadComponent MetalToolchain..."
+            xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain
+            xcrun --sdk iphoneos metal --version
+          fi
           xcodebuild -version
           SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
           SDK_MAJOR="${SDK_VER%%.*}"
