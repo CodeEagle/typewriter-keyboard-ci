@@ -544,10 +544,10 @@ jobs:
           fi
 
           ASC_STEP_ENV="$RUNNER_TEMP/asc_attached.env"
-          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" "$ASC_STEP_ENV" <<'PY'
-          import base64, json, shlex, subprocess, sys, time, urllib.error, urllib.request
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" "$ASC_STEP_ENV" "$SHORT_VER" "$SUBMIT_FOR_REVIEW" "$RUNNER_TEMP/src" <<'PY'
+          import base64, json, pathlib, re, shlex, subprocess, sys, time, urllib.error, urllib.request
 
-          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env, step_env = sys.argv[1:8]
+          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env, step_env, short_ver, submit_flag, src_root = sys.argv[1:11]
           min_build = int(expected_build_str)
 
           def b64u(data: bytes) -> str:
@@ -627,7 +627,7 @@ jobs:
               })
               print(f"[ASC] Patched usesNonExemptEncryption=false on Build {b_num} ({b_id})")
 
-          # 2. Resolve iOS appStoreVersion (preferring 1.0) and cancel in-flight reviewSubmission if an older build is attached
+          # 2. Resolve or create iOS appStoreVersion matching short_ver (e.g. 1.0.1 after 1.0 approval)
           EDITABLE_STATES = {
               "PREPARE_FOR_SUBMISSION",
               "DEVELOPER_REJECTED",
@@ -635,13 +635,15 @@ jobs:
               "METADATA_REJECTED",
               "INVALID_BINARY",
           }
-          CANCELABLE_STATES = {
+          IN_REVIEW_CANCELABLE_STATES = {
               "WAITING_FOR_REVIEW",
               "IN_REVIEW",
+          }
+          APPROVED_PENDING_RELEASE_STATES = {
               "PENDING_DEVELOPER_RELEASE",
               "PENDING_APPLE_RELEASE",
           }
-          vers = asc_req("GET", f"/v1/apps/{app_id}/appStoreVersions?filter[platform]=IOS&include=build&limit=10")
+          vers = asc_req("GET", f"/v1/apps/{app_id}/appStoreVersions?filter[platform]=IOS&include=build,appStoreReviewDetail&limit=10")
           v_list = vers.get("data") or []
           if not v_list:
               raise RuntimeError(f"No iOS appStoreVersion found for app {app_id}")
@@ -650,19 +652,83 @@ jobs:
               for inc in (vers.get("included") or [])
               if inc.get("type") == "builds"
           }
+          rds_by_id = {
+              inc["id"]: inc
+              for inc in (vers.get("included") or [])
+              if inc.get("type") == "appStoreReviewDetails"
+          }
+
+          def parse_whats_new_strings(fp: pathlib.Path) -> str:
+              if not fp.exists():
+                  return ""
+              raw_s = fp.read_text(encoding="utf-8", errors="replace")
+              m = re.search(r'"whatsNew"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;', raw_s, re.S)
+              if not m:
+                  return ""
+              val = m.group(1)
+              val = val.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+              return val.strip()
+
           chosen_ver = next(
-              (v for v in v_list if (v.get("attributes") or {}).get("versionString") == "1.0"),
-              v_list[0],
+              (v for v in v_list if (v.get("attributes") or {}).get("versionString") == short_ver),
+              None,
           )
+          if chosen_ver is None:
+              chosen_ver = next(
+                  (v for v in v_list if (v.get("attributes") or {}).get("appStoreState") in EDITABLE_STATES),
+                  None,
+              )
+
+          skip_version_attach = False
+          if chosen_ver is None:
+              prev_ver = v_list[0]
+              prev_state = (prev_ver.get("attributes") or {}).get("appStoreState", "")
+              prev_vstr = (prev_ver.get("attributes") or {}).get("versionString", "")
+              print(f"[ASC] Existing version {prev_vstr} is in state={prev_state}; attempting to create iOS version {short_ver}...")
+              try:
+                  created_resp = asc_req("POST", "/v1/appStoreVersions", {
+                      "data": {
+                          "type": "appStoreVersions",
+                          "attributes": {"platform": "IOS", "versionString": short_ver},
+                          "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
+                      }
+                  })
+                  chosen_ver = created_resp.get("data")
+                  print(f"[ASC] Created new iOS appStoreVersion {short_ver} (id={chosen_ver['id']})")
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 409 and prev_state in APPROVED_PENDING_RELEASE_STATES and str(submit_flag).lower() != "true":
+                      print(
+                          f"[ASC] Approved iOS version {prev_vstr} is in {prev_state} (cannot create {short_ver} until {prev_vstr} transitions to READY_FOR_SALE). "
+                          f"TestFlight Build {b_num} (v{short_ver}, id={b_id}) is VALID & usesNonExemptEncryption=false and ready in TestFlight!"
+                      )
+                      skip_version_attach = True
+                  else:
+                      raise
+
+          if skip_version_attach:
+              with open(github_env, "a", encoding="utf-8") as f:
+                  f.write("ASC_VERSION_ID=\n")
+                  f.write(f"ASC_VERSION_STRING={short_ver}\n")
+                  f.write(f"ASC_ATTACHED_BUILD={b_num}\n")
+                  f.write(f"ASC_ATTACHED_BUILD_ID={b_id}\n")
+                  f.write("ASC_SKIP_VALIDATE=true\n")
+              with open(step_env, "w", encoding="utf-8") as sf:
+                  sf.write("export ASC_VERSION_ID=''\n")
+                  sf.write(f"export ASC_VERSION_STRING={shlex.quote(str(short_ver))}\n")
+                  sf.write(f"export ASC_ATTACHED_BUILD={shlex.quote(str(b_num))}\n")
+                  sf.write(f"export ASC_ATTACHED_BUILD_ID={shlex.quote(str(b_id))}\n")
+                  sf.write("export ASC_SKIP_VALIDATE=true\n")
+              sys.exit(0)
+
           ver_id = chosen_ver["id"]
           ver_attrs = chosen_ver.get("attributes") or {}
-          ver_str = ver_attrs.get("versionString", "1.0")
-          ver_state = ver_attrs.get("appStoreState", "")
+          ver_str = ver_attrs.get("versionString", short_ver)
+          ver_state = ver_attrs.get("appStoreState", "PREPARE_FOR_SUBMISSION")
           rel_build_id = (((chosen_ver.get("relationships") or {}).get("build") or {}).get("data") or {}).get("id")
           cur_build_ver = str(((builds_by_id.get(rel_build_id or "") or {}).get("attributes") or {}).get("version") or "")
-          print(f"[ASC] Found iOS version {ver_str} (id={ver_id}, state={ver_state}, currentBuild={cur_build_ver or 'none'})")
+          print(f"[ASC] Target iOS version {ver_str} (id={ver_id}, state={ver_state}, currentBuild={cur_build_ver or 'none'})")
 
-          if ver_state in CANCELABLE_STATES and (not cur_build_ver.isdigit() or int(cur_build_ver) < int(b_num)):
+          if ver_state in IN_REVIEW_CANCELABLE_STATES and (not cur_build_ver.isdigit() or int(cur_build_ver) < int(b_num)):
               print(f"[ASC] Canceling active review submission for iOS {ver_str} (Build {cur_build_ver}) to replace with VALID Build {b_num}...")
               subs = asc_req("GET", f"/v1/reviewSubmissions?filter[app]={app_id}&filter[platform]=IOS&limit=20").get("data") or []
               canceled_any = False
@@ -680,7 +746,6 @@ jobs:
                       })
                       canceled_any = True
               if not canceled_any:
-                  print(f"[ASC] No active reviewSubmissions matched; trying legacy DELETE /v1/appStoreVersionSubmissions/{ver_id} fallback...")
                   try:
                       asc_req("DELETE", f"/v1/appStoreVersionSubmissions/{ver_id}")
                   except urllib.error.HTTPError as exc:
@@ -700,6 +765,68 @@ jobs:
           if ver_state not in EDITABLE_STATES:
               raise RuntimeError(f"iOS version {ver_str} ({ver_id}) is in non-editable state {ver_state!r}")
 
+          if ver_str != short_ver:
+              asc_req("PATCH", f"/v1/appStoreVersions/{ver_id}", {
+                  "data": {"type": "appStoreVersions", "id": ver_id, "attributes": {"versionString": short_ver}}
+              })
+              ver_str = short_ver
+              print(f"[ASC] Updated editable appStoreVersion ({ver_id}) versionString -> {short_ver}")
+
+          if not str(ver_attrs.get("copyright") or "").strip():
+              asc_req("PATCH", f"/v1/appStoreVersions/{ver_id}", {
+                  "data": {"type": "appStoreVersions", "id": ver_id, "attributes": {"copyright": "2026 SelfStudio"}}
+              })
+
+          existing_rd = None
+          try:
+              existing_rd = asc_req("GET", f"/v1/appStoreVersions/{ver_id}/appStoreReviewDetail").get("data")
+          except Exception:
+              existing_rd = None
+          if not (existing_rd and existing_rd.get("id")):
+              donor_rd_attrs = next((r.get("attributes") or {} for r in rds_by_id.values() if (r.get("attributes") or {}).get("notes")), {})
+              rn_path = pathlib.Path(src_root, "AppStore/metadata/review_notes.md")
+              fallback_notes = rn_path.read_text("utf-8", "ignore").strip() if rn_path.exists() else "KeyboardSmith offline 3D mechanical & living pond keyboard. Launch host app to test all 11 skins, 13 acoustics, 10 layouts and 13 offline lexicons immediately."
+              rd_payload = {
+                  "contactFirstName": donor_rd_attrs.get("contactFirstName") or "Lincoln",
+                  "contactLastName": donor_rd_attrs.get("contactLastName") or "SelfStudio",
+                  "contactEmail": donor_rd_attrs.get("contactEmail") or "support@selfstudio.fun",
+                  "contactPhone": donor_rd_attrs.get("contactPhone") or "+8613800138000",
+                  "demoAccountRequired": False,
+                  "notes": donor_rd_attrs.get("notes") or fallback_notes,
+              }
+              asc_req("POST", "/v1/appStoreReviewDetails", {
+                  "data": {
+                      "type": "appStoreReviewDetails",
+                      "attributes": rd_payload,
+                      "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": ver_id}}},
+                  }
+              })
+              print(f"[ASC] Populated appStoreReviewDetails on version {ver_str} ({ver_id})")
+
+          if ver_str != "1.0":
+              wn_dir = pathlib.Path(src_root, "AppStore/metadata/whats-new")
+              en_fallback_wn = parse_whats_new_strings(wn_dir / "en-US.strings")
+              locs_resp = asc_req("GET", f"/v1/appStoreVersions/{ver_id}/appStoreVersionLocalizations?limit=50").get("data") or []
+              patched_wn = 0
+              for loc_obj in locs_resp:
+                  lid = loc_obj["id"]
+                  lattrs = loc_obj.get("attributes") or {}
+                  lcode = lattrs.get("locale", "en-US")
+                  patch_d = {}
+                  if not str(lattrs.get("whatsNew") or "").strip():
+                      wn_val = parse_whats_new_strings(wn_dir / f"{lcode}.strings") or en_fallback_wn
+                      if wn_val:
+                          patch_d["whatsNew"] = wn_val
+                  if not str(lattrs.get("supportUrl") or "").strip():
+                      patch_d["supportUrl"] = "https://selfstudio.fun/keyboardsmith/"
+                  if patch_d:
+                      asc_req("PATCH", f"/v1/appStoreVersionLocalizations/{lid}", {
+                          "data": {"type": "appStoreVersionLocalizations", "id": lid, "attributes": patch_d}
+                      })
+                      patched_wn += 1
+              if patched_wn:
+                  print(f"[ASC] Populated whatsNew/supportUrl across {patched_wn} localizations on {ver_str}")
+
           # 3. Attach new VALID build to editable appStoreVersion
           asc_req("PATCH", f"/v1/appStoreVersions/{ver_id}/relationships/build", {
               "data": {"type": "builds", "id": b_id}
@@ -716,15 +843,21 @@ jobs:
               f.write(f"ASC_VERSION_STRING={ver_str}\n")
               f.write(f"ASC_ATTACHED_BUILD={b_num}\n")
               f.write(f"ASC_ATTACHED_BUILD_ID={b_id}\n")
+              f.write("ASC_SKIP_VALIDATE=false\n")
           with open(step_env, "w", encoding="utf-8") as sf:
               sf.write(f"export ASC_VERSION_ID={shlex.quote(str(ver_id))}\n")
               sf.write(f"export ASC_VERSION_STRING={shlex.quote(str(ver_str))}\n")
               sf.write(f"export ASC_ATTACHED_BUILD={shlex.quote(str(b_num))}\n")
               sf.write(f"export ASC_ATTACHED_BUILD_ID={shlex.quote(str(b_id))}\n")
+              sf.write("export ASC_SKIP_VALIDATE=false\n")
           PY
 
           source "$ASC_STEP_ENV"
           rm -f "$ASC_STEP_ENV"
+          if [ "${ASC_SKIP_VALIDATE:-false}" = "true" ]; then
+            echo "- **testflight-valid**: Build \`${ASC_ATTACHED_BUILD}\` (\`${ASC_ATTACHED_BUILD_ID}\`, v\`${ASC_VERSION_STRING}\`) is **VALID** on TestFlight (approved 1.0 pending release kept untouched)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           export ASC_BYPASS_KEYCHAIN=1
           export ASC_PRIVATE_KEY_PATH="$P8_PATH"
           VALIDATE_ARGS=(--app 6841386928 --version-id "$ASC_VERSION_ID" --platform IOS)
