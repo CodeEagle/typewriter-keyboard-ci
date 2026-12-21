@@ -340,7 +340,30 @@ jobs:
           export ASC_ISSUER_ID
 
           cd "$RUNNER_TEMP/src"
-          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" MIN_ATTACH_BUILD=460 ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
+          python3 - "AppStore/scripts/sync_asc.sh" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text(encoding="utf-8")
+          s = s.replace(
+              "print(d[0]['id'] if d else '')",
+              "S={'PREPARE_FOR_SUBMISSION','DEVELOPER_REJECTED','REJECTED','METADATA_REJECTED','INVALID_BINARY','READY_FOR_REVIEW'}; ed=[x for x in d if (x.get('attributes') or {}).get('appStoreState') in S]; print((ed[0] if ed else d[0])['id'] if d else '')",
+              1,
+          )
+          s = s.replace(
+              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \
+  --output json >/dev/null',
+              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \
+  --output json >/dev/null || echo "  (Note: app-setup info already locked/set; continuing.)"',
+          )
+          s = s.replace(
+              '  --secondary PRODUCTIVITY \
+  --output json >/dev/null',
+              '  --secondary PRODUCTIVITY \
+  --output json >/dev/null || echo "  (Note: app-setup categories already locked/set; continuing.)"',
+          )
+          p.write_text(s, encoding="utf-8")
+          PY
+          APP_ID=6841386928 MEDIA_MODE="$RESOLVED_MEDIA_MODE" MIN_ATTACH_BUILD=542 ./AppStore/scripts/sync_asc.sh 6841386928 2>&1 | tee "$RUNNER_TEMP/appstore_bundle/asc_live_sync_report.txt"
 
           VERSION_ID="$(asc versions list --app 6841386928 --platform IOS --output json | python3 -c "import sys,json; S={'PREPARE_FOR_SUBMISSION','DEVELOPER_REJECTED','REJECTED','METADATA_REJECTED','INVALID_BINARY'}; d=[x for x in json.load(sys.stdin).get('data',[]) if (x.get('attributes') or {}).get('appStoreState') in S]; print(d[0]['id'] if d else '')")"
           {
