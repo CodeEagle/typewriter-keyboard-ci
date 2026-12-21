@@ -350,16 +350,12 @@ jobs:
               1,
           )
           s = s.replace(
-              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \
-  --output json >/dev/null',
-              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \
-  --output json >/dev/null || echo "  (Note: app-setup info already locked/set; continuing.)"',
+              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \\\n  --output json >/dev/null',
+              '  --content-rights "DOES_NOT_USE_THIRD_PARTY_CONTENT" \\\n  --output json >/dev/null || echo "  (Note: app-setup info already locked/set; continuing.)"',
           )
           s = s.replace(
-              '  --secondary PRODUCTIVITY \
-  --output json >/dev/null',
-              '  --secondary PRODUCTIVITY \
-  --output json >/dev/null || echo "  (Note: app-setup categories already locked/set; continuing.)"',
+              '  --secondary PRODUCTIVITY \\\n  --output json >/dev/null',
+              '  --secondary PRODUCTIVITY \\\n  --output json >/dev/null || echo "  (Note: app-setup categories already locked/set; continuing.)"',
           )
           p.write_text(s, encoding="utf-8")
           PY
