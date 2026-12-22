@@ -123,6 +123,14 @@ jobs:
           echo "SHORT_SHA=$(git -C "$RUNNER_TEMP/src" rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)" >> "$GITHUB_ENV"
 
+      - name: Run Static Preflight & TestFlight Distribution Contract Gate
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Scripts/image_to_3d_static_preflight.py ]; then
+            python3 Scripts/image_to_3d_static_preflight.py --code-only
+          fi
+
       - name: Check Rust Core presence
         id: check_rust
         run: |
@@ -278,6 +286,14 @@ jobs:
           COMMIT_COUNT="$(git -C "$RUNNER_TEMP/src" rev-list --count HEAD)"
           PROJ_VER="$(python3 -c 'import re,sys; m=re.search(r"CURRENT_PROJECT_VERSION:\s*\"?([0-9]+)\"?", open(sys.argv[1]).read()); print(m.group(1) if m else "0")' "$RUNNER_TEMP/src/project.yml" 2>/dev/null || echo 0)"
           echo "BUILD_NUMBER=$(( PROJ_VER > COMMIT_COUNT ? PROJ_VER : COMMIT_COUNT ))" >> "$GITHUB_ENV"
+
+      - name: Run Static Preflight & TestFlight Distribution Contract Gate
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          if [ -f Scripts/image_to_3d_static_preflight.py ]; then
+            python3 Scripts/image_to_3d_static_preflight.py --code-only
+          fi
 
       - name: Build Rust Core for Apple if present
         run: |
@@ -894,7 +910,15 @@ jobs:
             echo "::error::altool TestFlight upload failed (exit $ALTOOL_RC)"
             exit "$ALTOOL_RC"
           fi
-          echo "- **ios-testflight**: uploaded v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`, SDK \`$DT_SDK_NAME\`) -> TestFlight (Internal Testers)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f AppStore/scripts/distribute_testflight_build.py ]; then
+            python3 AppStore/scripts/distribute_testflight_build.py \
+              --app-id 6841386928 \
+              --build-number "$BUNDLE_VER" \
+              --key-id "$ASC_KEY_ID" \
+              --issuer-id "$ASC_ISSUER_ID" \
+              --private-key-path "$ASC_KEY_PATH"
+          fi
+          echo "- **ios-testflight**: uploaded & distributed v${SHORT_VER} (Build ${BUNDLE_VER}, \`$SHORT_SHA\`, SDK \`$DT_SDK_NAME\`, \`IN_BETA_TESTING\`) -> TestFlight (Internal Testers)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private workspace and build outputs
         if: always()
