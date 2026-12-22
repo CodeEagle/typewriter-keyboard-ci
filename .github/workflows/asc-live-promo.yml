@@ -1,0 +1,44 @@
+name: ASC Live Promotional Text
+
+# Promotional text is the one App Store field Apple lets you change on a
+# live version without review. This sets it on every iOS version of the
+# app (the live one and any editable one) for the locales in
+# promo-target.json. It changes nothing else and submits nothing.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "promo-target.json"
+      - ".github/workflows/asc-live-promo.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twk-asc-live-promo
+  cancel-in-progress: false
+
+jobs:
+  set-promo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set promotional text in App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
+            echo "::error::Missing ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY_BASE64 secrets"
+            exit 1
+          fi
+          P8="$RUNNER_TEMP/asc.p8"
+          printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$P8"
+          chmod 600 "$P8"
+          ASC_PRIVATE_KEY_PATH="$P8" python3 scripts/asc_set_promo.py promo-target.json
+          rm -f "$P8"
