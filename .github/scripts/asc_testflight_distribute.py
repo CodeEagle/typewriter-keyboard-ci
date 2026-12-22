@@ -4,18 +4,24 @@ App Store Connect TestFlight Diagnostic & Automatic Internal Distribution Gate.
 
 1. Diagnoses and compares an optional reference build (e.g. Build 550) against the target
    VALID build (e.g. Build 555), printing minOsVersion, expired, usesNonExemptEncryption,
-   buildBetaDetail (internalBuildState, externalBuildState, autoNotifyEnabled), betaGroups,
-   betaTesters, individualTesters, and active ASC team users (with all emails masked).
-2. Enforces export compliance (usesNonExemptEncryption = false), enables autoNotifyEnabled
-   on buildBetaDetails when supported, and populates zh-Hans / en-US betaBuildLocalizations.
+   preReleaseVersions (detecting any higher-semver legacy build shadowing the current train,
+   such as 1.3.0 Build 10 shadowing 1.0.1 Build 555), buildBetaDetail (internalBuildState,
+   externalBuildState, autoNotifyEnabled), betaGroups, betaTesters, individualTesters, and
+   active ASC team users with app visibility (all emails masked).
+2. Enforces export compliance (usesNonExemptEncryption = false), expires any legacy prototype
+   build that has a lower CFBundleVersion + older uploadedDate but higher semantic marketing
+   version (preventing iOS TestFlight UI from pinning an older prototype train above 1.0.1),
+   enables autoNotifyEnabled on buildBetaDetails when supported, and populates zh-Hans / en-US
+   betaBuildLocalizations (What to Test notes).
 3. Ensures all internal betaGroups have hasAccessToAllBuilds = true (creating a writable
    custom internal group if none exists or if Apple-managed system groups reject PATCH),
-   syncs all active ASC /v1/users (+ default admin tester) into internal group betaTesters,
-   and explicitly attaches the build via POST /v1/betaGroups/{group_id}/relationships/builds
-   (plus individualTesters if the reference build relied on individualTesters).
+   syncs all app-visible active ASC /v1/users (+ default admin tester) into internal group
+   betaTesters (filtering existing betaTesters by filter[apps]={app_id} to avoid cross-app
+   HTTP 409 collisions), and calls POST /v1/betaGroups/{group_id}/relationships/builds.
 4. Performs a hard-gate read-back verification asserting processingState == VALID,
-   usesNonExemptEncryption == false, internalBuildState == IN_BETA_TESTING, and >= 1
-   internal betaGroup containing >= 1 betaTesters has the target build attached.
+   usesNonExemptEncryption == false, internalBuildState == IN_BETA_TESTING, zero shadowing
+   higher-semver legacy builds, and >= 1 internal betaGroup containing >= 1 betaTesters with
+   the target build attached.
 """
 
 from __future__ import annotations
@@ -92,6 +98,16 @@ def sanitize_log_text(text: str) -> str:
 
 def log(msg: str) -> None:
     print(sanitize_log_text(msg), flush=True)
+
+
+def semver_tuple(ver_str: str) -> tuple[int, ...]:
+    parts = re.findall(r"\d+", str(ver_str or ""))
+    if not parts:
+        return (0,)
+    nums = [int(p) for p in parts[:4]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
 
 
 def b64u(data: bytes) -> str:
@@ -246,7 +262,9 @@ def parse_whats_new_strings(fp: pathlib.Path) -> str:
     return val.strip()
 
 
-def fetch_all_groups_and_maps(client: ASCClient, app_id: str) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, set[str]]]:
+def fetch_all_groups_and_maps(
+    client: ASCClient, app_id: str
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, set[str]]]:
     groups, _ = client.paginate(f"/v1/apps/{app_id}/betaGroups?limit=50")
     testers_by_gid: dict[str, list[dict[str, Any]]] = {}
     build_ids_by_gid: dict[str, set[str]] = {}
@@ -256,24 +274,49 @@ def fetch_all_groups_and_maps(client: ASCClient, app_id: str) -> tuple[list[dict
         testers_by_gid[gid] = g_testers
 
         b_ids: set[str] = set()
-        try:
-            _, recent_b = client.request(
-                "GET",
-                f"/v1/builds?filter[app]={app_id}&filter[betaGroups]={gid}&sort=-uploadedDate&limit=50&fields[builds]=version,processingState",
-                quiet_errors=True,
-            )
-            for b in recent_b.get("data") or []:
-                b_ids.add(b["id"])
-        except Exception:
-            pass
         g_builds, _ = client.paginate(
-            f"/v1/betaGroups/{gid}/builds?limit=200&fields[builds]=version,processingState",
+            f"/v1/betaGroups/{gid}/builds?limit=200&fields[builds]=version,processingState,expired",
             max_pages=10,
         )
         for b in g_builds:
             b_ids.add(b["id"])
         build_ids_by_gid[gid] = b_ids
     return groups, testers_by_gid, build_ids_by_gid
+
+
+def inspect_prerelease_trains(client: ASCClient, app_id: str) -> list[dict[str, Any]]:
+    prvs, _ = client.paginate(f"/v1/preReleaseVersions?filter[app]={app_id}&limit=50")
+    trains: list[dict[str, Any]] = []
+    for prv in prvs:
+        pid = prv["id"]
+        pa = prv.get("attributes") or {}
+        v_str = str(pa.get("version") or "")
+        platform = str(pa.get("platform") or "IOS")
+        pbs, _ = client.paginate(f"/v1/preReleaseVersions/{pid}/builds?limit=100")
+        active_builds = []
+        for b in pbs:
+            ba = b.get("attributes") or {}
+            if ba.get("expired") is False and ba.get("processingState") == "VALID":
+                active_builds.append(
+                    {
+                        "id": b["id"],
+                        "version": str(ba.get("version") or ""),
+                        "uploadedDate": str(ba.get("uploadedDate") or ""),
+                        "usesNonExemptEncryption": ba.get("usesNonExemptEncryption"),
+                    }
+                )
+        trains.append(
+            {
+                "preReleaseVersionId": pid,
+                "marketingVersion": v_str,
+                "platform": platform,
+                "totalBuilds": len(pbs),
+                "activeNonExpiredBuildsCount": len(active_builds),
+                "activeNonExpiredBuilds": active_builds,
+            }
+        )
+    trains.sort(key=lambda t: semver_tuple(t["marketingVersion"]), reverse=True)
+    return trains
 
 
 def inspect_build(
@@ -352,6 +395,14 @@ def inspect_build(
     except Exception:
         pass
 
+    usages_summary = None
+    try:
+        u_code, u_resp = client.request("GET", f"/v1/builds/{build_id}/metrics/betaBuildUsages", allow_statuses={400, 404}, quiet_errors=True)
+        if u_code == 200:
+            usages_summary = (((u_resp.get("data") or [{}])[0].get("dataPoints") or [{}])[0].get("values") or {})
+    except Exception:
+        pass
+
     attached_groups_summary = []
     for g in groups:
         gid = g["id"]
@@ -394,6 +445,7 @@ def inspect_build(
         "marketingVersion": pre_attrs.get("version"),
         "platform": pre_attrs.get("platform") or "IOS",
         "processingState": b_attrs.get("processingState"),
+        "buildAudienceType": b_attrs.get("buildAudienceType"),
         "usesNonExemptEncryption": b_attrs.get("usesNonExemptEncryption"),
         "minOsVersion": b_attrs.get("minOsVersion"),
         "expired": b_attrs.get("expired"),
@@ -401,6 +453,7 @@ def inspect_build(
         "expirationDate": b_attrs.get("expirationDate"),
         "computedMinMacOsVersion": b_attrs.get("computedMinMacOsVersion"),
         "lsMinimumSystemVersion": b_attrs.get("lsMinimumSystemVersion"),
+        "betaBuildUsages": usages_summary,
         "buildBetaDetail": {
             "id": (bbd_obj or {}).get("id"),
             "autoNotifyEnabled": bbd_attrs.get("autoNotifyEnabled"),
@@ -496,7 +549,6 @@ def create_custom_internal_group(client: ASCClient, app_id: str, existing_names:
         log(f"[ASC] Created custom internal betaGroup '{candidate_name}' (id={g['id']}, hasAccessToAllBuilds=True)")
         return g
 
-    # Fallback minimal POST + PATCH
     payload_min = {
         "data": {
             "type": "betaGroups",
@@ -525,6 +577,67 @@ def create_custom_internal_group(client: ASCClient, app_id: str, existing_names:
     return g
 
 
+def expire_shadowing_legacy_trains(
+    client: ASCClient,
+    app_id: str,
+    target_id: str,
+    target_ver: str,
+    target_marketing_ver: str,
+    target_uploaded_date: str,
+    trains: list[dict[str, Any]],
+) -> list[str]:
+    """
+    In iOS TestFlight, the primary app entry & top-level UPDATE button always pick the highest
+    non-expired semantic CFBundleShortVersionString (preReleaseVersion). If an older prototype
+    build with a lower CFBundleVersion (e.g. v1.3.0 Build 10 from Dec 6) remains non-expired,
+    it shadows newer builds on lower marketing versions (e.g. v1.0.1 Build 555 from Dec 21)
+    and hides them inside 'Previous Builds'. Safely expire only older, lower-build-number,
+    non-AppStoreVersion-attached legacy builds whose semver > target_marketing_ver.
+    """
+    if not target_marketing_ver or not target_ver.isdigit():
+        return []
+    target_sv = semver_tuple(target_marketing_ver)
+    target_bnum = int(target_ver)
+
+    # Never expire any build currently attached to an App Store Version
+    _, asv_resp = client.request("GET", f"/v1/apps/{app_id}/appStoreVersions?include=build&limit=20")
+    protected_build_ids = set()
+    for v in asv_resp.get("data") or []:
+        bid = (((v.get("relationships") or {}).get("build") or {}).get("data") or {}).get("id")
+        if bid:
+            protected_build_ids.add(bid)
+
+    expired_ids: list[str] = []
+    for tr in trains:
+        tr_mv = str(tr.get("marketingVersion") or "")
+        if semver_tuple(tr_mv) <= target_sv:
+            continue
+        for b in tr.get("activeNonExpiredBuilds") or []:
+            bid = b["id"]
+            bver_str = str(b.get("version") or "")
+            bup = str(b.get("uploadedDate") or "")
+            if bid == target_id or bid in protected_build_ids:
+                continue
+            if bver_str.isdigit() and int(bver_str) < target_bnum and (not target_uploaded_date or bup < target_uploaded_date):
+                log(
+                    f"[ASC] Expiring shadowing legacy prototype build v{tr_mv} ({bver_str}, id={bid}, uploaded={bup}) "
+                    f"so v{target_marketing_ver} ({target_ver}) surfaces at top of iOS TestFlight..."
+                )
+                e_code, _ = client.request(
+                    "PATCH",
+                    f"/v1/builds/{bid}",
+                    {"data": {"type": "builds", "id": bid, "attributes": {"expired": True}}},
+                    allow_statuses={400, 403, 409, 422},
+                    quiet_errors=True,
+                )
+                if 200 <= e_code < 300:
+                    expired_ids.append(bid)
+                    log(f"[ASC] Successfully expired shadowing build v{tr_mv} ({bver_str}, id={bid})")
+                else:
+                    log(f"[ASC Warning] PATCH expired=True on {bid} returned HTTP {e_code}")
+    return expired_ids
+
+
 def run_distribution(args: argparse.Namespace) -> int:
     key_id = (args.key_id or os.environ.get("ASC_KEY_ID") or "").strip()
     issuer_id = (args.issuer_id or os.environ.get("ASC_ISSUER_ID") or "").strip()
@@ -541,6 +654,7 @@ def run_distribution(args: argparse.Namespace) -> int:
         log(f"[ASC] Target Build resolved: Build {target_ver} (id={target_id})")
 
         groups, testers_by_gid, build_ids_by_gid = fetch_all_groups_and_maps(client, app_id)
+        trains_before = inspect_prerelease_trains(client, app_id)
         users, _ = client.paginate("/v1/users?limit=50")
 
         users_summary = []
@@ -550,21 +664,31 @@ def run_distribution(args: argparse.Namespace) -> int:
             desired_testers[default_admin_email.lower()] = (default_admin_email, "Lincoln", "Law")
 
         for u in users:
+            uid = u.get("id")
             u_attrs = u.get("attributes") or {}
             uname = str(u_attrs.get("username") or u_attrs.get("email") or "").strip()
             fname = str(u_attrs.get("firstName") or "Tester").strip()
             lname = str(u_attrs.get("lastName") or "Internal").strip()
             roles = u_attrs.get("roles") or []
             all_vis = u_attrs.get("allAppsVisible")
+            has_app_access = bool(all_vis)
+            if not has_app_access and uid:
+                try:
+                    vis_apps, _ = client.paginate(f"/v1/users/{uid}/visibleApps?limit=50")
+                    has_app_access = any(a.get("id") == app_id for a in vis_apps)
+                except Exception:
+                    has_app_access = False
+
             users_summary.append(
                 {
-                    "id": u.get("id"),
+                    "id": uid,
                     "usernameMasked": mask_email(uname),
                     "roles": roles,
                     "allAppsVisible": all_vis,
+                    "hasTargetAppAccess": has_app_access,
                 }
             )
-            if "@" in uname:
+            if "@" in uname and has_app_access:
                 desired_testers[uname.lower()] = (uname, fname, lname)
 
         groups_overview = []
@@ -603,6 +727,7 @@ def run_distribution(args: argparse.Namespace) -> int:
 
         diag_report = {
             "appId": app_id,
+            "preReleaseVersionTrainsBefore": trains_before,
             "activeTeamUsersCount": len(users_summary),
             "activeTeamUsers": users_summary,
             "allBetaGroupsCount": len(groups_overview),
@@ -613,7 +738,6 @@ def run_distribution(args: argparse.Namespace) -> int:
         log("=== [Diagnostic Comparison: Old Reference Build vs Target Build BEFORE Fix] ===")
         log(json.dumps(diag_report, indent=2, ensure_ascii=False))
 
-        # Hard check binary readiness on target build
         if before_target_diag["processingState"] != "VALID":
             raise RuntimeError(
                 f"Target Build {target_ver} ({target_id}) is not VALID: processingState={before_target_diag['processingState']!r}"
@@ -621,8 +745,19 @@ def run_distribution(args: argparse.Namespace) -> int:
         if before_target_diag["expired"] is True:
             raise RuntimeError(f"Target Build {target_ver} ({target_id}) is expired=True!")
 
-        log(f"=== [Step 2/4] Configuring Compliance, Auto-Notify & Bilingual What-to-Test on Build {target_ver} ===")
-        # 2a. usesNonExemptEncryption = false
+        log(f"=== [Step 2/4] Expiring Shadowing Prototype Trains, Compliance, Auto-Notify & What-to-Test on Build {target_ver} ===")
+        # 2a. Expire any higher-semver older prototype builds (e.g. 1.3.0 Build 10 shadowing 1.0.1 Build 555)
+        expire_shadowing_legacy_trains(
+            client=client,
+            app_id=app_id,
+            target_id=target_id,
+            target_ver=target_ver,
+            target_marketing_ver=str(before_target_diag.get("marketingVersion") or ""),
+            target_uploaded_date=str(before_target_diag.get("uploadedDate") or ""),
+            trains=trains_before,
+        )
+
+        # 2b. usesNonExemptEncryption = false
         if before_target_diag["usesNonExemptEncryption"] is not False:
             client.request(
                 "PATCH",
@@ -639,7 +774,7 @@ def run_distribution(args: argparse.Namespace) -> int:
         else:
             log(f"[ASC] Confirmed usesNonExemptEncryption=False already set on Build {target_ver}")
 
-        # 2b. buildBetaDetails autoNotifyEnabled = true
+        # 2c. buildBetaDetails autoNotifyEnabled = true
         bbd_id = (before_target_diag.get("buildBetaDetail") or {}).get("id")
         bbd_auto = (before_target_diag.get("buildBetaDetail") or {}).get("autoNotifyEnabled")
         if bbd_id and bbd_auto is not True:
@@ -663,7 +798,7 @@ def run_distribution(args: argparse.Namespace) -> int:
         else:
             log(f"[ASC] buildBetaDetails ({bbd_id}) autoNotifyEnabled={bbd_auto}")
 
-        # 2c. Bilingual betaBuildLocalizations (zh-Hans & en-US)
+        # 2d. Bilingual betaBuildLocalizations (zh-Hans & en-US)
         zh_note = (args.whats_new_zh or "").strip()
         en_note = (args.whats_new_en or "").strip()
         if args.src_root:
@@ -777,24 +912,20 @@ def run_distribution(args: argparse.Namespace) -> int:
             created_g = create_custom_internal_group(client, app_id, existing_group_names)
             internal_groups.append(created_g)
 
-        # Pre-lookup existing betaTesters by email
+        # Pre-lookup existing betaTesters SCOPED TO THIS APP (filter[apps]={app_id}) so foreign-app
+        # betaTester IDs never trigger HTTP 409 STATE_ERROR!
         known_tester_id_by_email: dict[str, str] = {}
-        for email_low, (email_orig, _, _) in desired_testers.items():
-            t_code, t_resp = client.request(
-                "GET",
-                f"/v1/betaTesters?filter[email]={urllib.parse.quote(email_orig)}&limit=5",
-                allow_statuses={400, 403, 404},
-                quiet_errors=True,
-            )
-            if 200 <= t_code < 300:
-                t_list = t_resp.get("data") or []
-                if t_list:
-                    known_tester_id_by_email[email_low] = t_list[0]["id"]
+        app_testers, _ = client.paginate(f"/v1/betaTesters?filter[apps]={app_id}&limit=100")
+        for t in app_testers:
+            em = str((t.get("attributes") or {}).get("email") or "").strip().lower()
+            if em:
+                known_tester_id_by_email[em] = t["id"]
 
         # Sync testers & attach target build on every internal group
         for g in internal_groups:
             gid = g["id"]
-            g_name = (g.get("attributes") or {}).get("name")
+            g_attrs = g.get("attributes") or {}
+            g_name = g_attrs.get("name")
             cur_testers, _ = client.paginate(f"/v1/betaGroups/{gid}/betaTesters?limit=100")
             cur_emails_low = {
                 str((t.get("attributes") or {}).get("email") or "").strip().lower()
@@ -807,6 +938,7 @@ def run_distribution(args: argparse.Namespace) -> int:
 
             for email_low, (email_orig, fname, lname) in desired_testers.items():
                 if email_low in cur_emails_low:
+                    log(f"[ASC] Confirmed betaTester {mask_email(email_orig)} already in internal group '{g_name}' ({gid})")
                     continue
                 attached_ok = False
                 existing_tid = known_tester_id_by_email.get(email_low)
@@ -818,8 +950,8 @@ def run_distribution(args: argparse.Namespace) -> int:
                         allow_statuses={400, 403, 409, 422},
                         quiet_errors=True,
                     )
-                    if (200 <= r_code < 300) or r_code == 409:
-                        log(f"[ASC] Linked existing betaTester {mask_email(email_orig)} -> group '{g_name}' ({gid}) [HTTP {r_code}]")
+                    if 200 <= r_code < 300:
+                        log(f"[ASC] Linked app betaTester {mask_email(email_orig)} -> group '{g_name}' ({gid}) [HTTP {r_code}]")
                         attached_ok = True
 
                 if not attached_ok:
@@ -846,15 +978,19 @@ def run_distribution(args: argparse.Namespace) -> int:
                         new_tid = ((c_resp.get("data") or {}).get("id") or "")
                         if new_tid:
                             known_tester_id_by_email[email_low] = new_tid
-                        log(f"[ASC] Created & linked betaTester {mask_email(email_orig)} -> group '{g_name}' ({gid})")
+                        log(f"[ASC] Created & linked betaTester {mask_email(email_orig)} -> group '{g_name}' ({gid}) [HTTP {c_code}]")
                     else:
+                        err_detail = "; ".join(
+                            str(e.get("detail") or e.get("title") or "")
+                            for e in (c_resp.get("errors") or [])
+                        )
                         log(
-                            f"[ASC Info] Skipping/unchanged betaTester {mask_email(email_orig)} on group '{g_name}' "
-                            f"({gid}) [HTTP {c_code}]"
+                            f"[ASC Info] POST /v1/betaTesters for {mask_email(email_orig)} on group '{g_name}' "
+                            f"({gid}) returned HTTP {c_code}: {err_detail}"
                         )
 
-            # Explicitly attach build to this internal group
-            b_code, _ = client.request(
+            # Explicitly call POST /v1/betaGroups/{gid}/relationships/builds
+            b_code, b_err = client.request(
                 "POST",
                 f"/v1/betaGroups/{gid}/relationships/builds",
                 {"data": [{"type": "builds", "id": target_id}]},
@@ -863,8 +999,12 @@ def run_distribution(args: argparse.Namespace) -> int:
             )
             if (200 <= b_code < 300) or b_code == 409:
                 log(f"[ASC] Attached Build {target_ver} ({target_id}) -> internal group '{g_name}' ({gid}) [HTTP {b_code}]")
+            elif b_code == 422 and g_attrs.get("hasAccessToAllBuilds") is True and target_id in build_ids_by_gid.get(gid, set()):
+                log(
+                    f"[ASC] Confirmed Build {target_ver} ({target_id}) is auto-attached to '{g_name}' ({gid}) "
+                    f"via hasAccessToAllBuilds=True (manual POST returned expected HTTP 422)"
+                )
             else:
-                # Fallback reverse relationship endpoint on builds
                 rev_code, _ = client.request(
                     "POST",
                     f"/v1/builds/{target_id}/relationships/betaGroups",
@@ -874,7 +1014,7 @@ def run_distribution(args: argparse.Namespace) -> int:
                 )
                 log(
                     f"[ASC] Fallback POST /v1/builds/{target_id}/relationships/betaGroups for '{g_name}' ({gid}) "
-                    f"returned HTTP {rev_code} (primary was HTTP {b_code})"
+                    f"returned HTTP {rev_code} (primary HTTP {b_code}: {b_err})"
                 )
 
         # If reference build (Build 550) had individualTesters, sync them to target build as well
@@ -889,13 +1029,15 @@ def run_distribution(args: argparse.Namespace) -> int:
             )
             log(f"[ASC] Synced {len(ref_indiv_ids)} reference individualTesters onto Build {target_ver} [HTTP {it_code}]")
 
-        log(f"=== [Step 4/4] Hard-Gate Read-Back Verification (Asserting IN_BETA_TESTING on Build {target_ver}) ===")
+        log(f"=== [Step 4/4] Hard-Gate Read-Back Verification (Asserting IN_BETA_TESTING & Top Active Train on Build {target_ver}) ===")
         verify_deadline = time.time() + 90
         after_diag: dict[str, Any] | None = None
+        trains_after: list[dict[str, Any]] = []
         qualified_internal_groups: list[dict[str, Any]] = []
 
         while True:
             groups_after, testers_after, builds_after = fetch_all_groups_and_maps(client, app_id)
+            trains_after = inspect_prerelease_trains(client, app_id)
             after_diag = inspect_build(client, target_id, groups_after, testers_after, builds_after)
             if after_diag is None:
                 raise RuntimeError(f"Read-back failed: Build {target_ver} ({target_id}) returned 404")
@@ -904,6 +1046,7 @@ def run_distribution(args: argparse.Namespace) -> int:
             p_state = after_diag.get("processingState")
             non_exempt = after_diag.get("usesNonExemptEncryption")
             is_expired = after_diag.get("expired")
+            target_mv = str(after_diag.get("marketingVersion") or "")
 
             qualified_internal_groups = [
                 g
@@ -911,10 +1054,22 @@ def run_distribution(args: argparse.Namespace) -> int:
                 if g.get("isInternalGroup") is True and int(g.get("testerCount") or 0) >= 1
             ]
 
+            shadowing_active = [
+                tr["marketingVersion"]
+                for tr in trains_after
+                if target_mv
+                and semver_tuple(tr["marketingVersion"]) > semver_tuple(target_mv)
+                and any(
+                    str(b.get("version") or "").isdigit() and int(b["version"]) < int(target_ver)
+                    for b in (tr.get("activeNonExpiredBuilds") or [])
+                )
+            ]
+
             log(
-                f"[ASC Verify Poll] Build {target_ver} ({target_id}): processingState={p_state}, "
+                f"[ASC Verify Poll] Build {target_ver} (v{target_mv}, {target_id}): processingState={p_state}, "
                 f"usesNonExemptEncryption={non_exempt}, expired={is_expired}, "
-                f"internalBuildState={internal_state}, qualifiedInternalGroups={len(qualified_internal_groups)}"
+                f"internalBuildState={internal_state}, qualifiedInternalGroups={len(qualified_internal_groups)}, "
+                f"shadowingLegacyTrains={shadowing_active}"
             )
 
             if (
@@ -923,6 +1078,7 @@ def run_distribution(args: argparse.Namespace) -> int:
                 and is_expired is False
                 and internal_state == "IN_BETA_TESTING"
                 and len(qualified_internal_groups) >= 1
+                and not shadowing_active
             ):
                 break
 
@@ -931,11 +1087,14 @@ def run_distribution(args: argparse.Namespace) -> int:
                     f"HARD GATE FAILED for Build {target_ver} ({target_id}): "
                     f"processingState={p_state!r}, usesNonExemptEncryption={non_exempt!r}, "
                     f"expired={is_expired!r}, internalBuildState={internal_state!r}, "
-                    f"qualifiedInternalGroups={qualified_internal_groups}"
+                    f"qualifiedInternalGroups={qualified_internal_groups}, shadowing={shadowing_active}"
                 )
             time.sleep(5)
 
         clean_after = {k: v for k, v in after_diag.items() if not k.startswith("_")}
+        clean_after["activePreReleaseTrainsAfter"] = [
+            tr for tr in trains_after if tr.get("activeNonExpiredBuildsCount", 0) > 0
+        ]
         log("=== [TestFlight Internal Distribution VERIFIED PASS] ===")
         log(json.dumps(clean_after, indent=2, ensure_ascii=False))
 
@@ -960,7 +1119,7 @@ def run_distribution(args: argparse.Namespace) -> int:
                 sf.write(
                     f"- **testflight-distribute**: Build `{target_ver}` (`{target_id}`, "
                     f"v`{clean_after.get('marketingVersion') or '1.0.1'}`) verified **`VALID`** + "
-                    f"**`IN_BETA_TESTING`** (`usesNonExemptEncryption=false`, internal groups: {grp_desc})\n"
+                    f"**`IN_BETA_TESTING`** (`usesNonExemptEncryption=false`, top active train, internal groups: {grp_desc})\n"
                 )
 
         return 0
