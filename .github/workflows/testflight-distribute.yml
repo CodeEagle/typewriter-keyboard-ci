@@ -1,0 +1,67 @@
+name: TestFlight Fast Internal Distribute & Diagnostic Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Target CFBundleVersion build number (default '555'; leave empty for latest VALID build)"
+        required: false
+        default: "555"
+        type: string
+      reference_build_id:
+        description: "Optional old build UUID for diagnostic comparison (default Build 550: 92b7708c-1362-4b97-a319-2fdbf3aa882a)"
+        required: false
+        default: "92b7708c-1362-4b97-a319-2fdbf3aa882a"
+        type: string
+      whats_new_zh:
+        description: "Optional zh-Hans TestFlight What-to-Test release note override"
+        required: false
+        default: ""
+        type: string
+      whats_new_en:
+        description: "Optional en-US TestFlight What-to-Test release note override"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twk-testflight-distribute-${{ inputs.build_number || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  distribute-testflight:
+    name: Diagnose & Distribute VALID Build to Internal TestFlight (IN_BETA_TESTING)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout CI Repo
+        uses: actions/checkout@v4
+
+      - name: Diagnose Build 550 vs Target Build, Push to Internal BetaGroups & Assert IN_BETA_TESTING
+        env:
+          ASC_APP_ID: "6841386928"
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_P8: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_REF_BUILD_ID: ${{ inputs.reference_build_id }}
+          INPUT_WHATS_NEW_ZH: ${{ inputs.whats_new_zh }}
+          INPUT_WHATS_NEW_EN: ${{ inputs.whats_new_en }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/asc_testflight_distribute.py \
+            --app-id "$ASC_APP_ID" \
+            --build-number "${INPUT_BUILD_NUMBER:-}" \
+            --reference-build-id "${INPUT_REF_BUILD_ID:-92b7708c-1362-4b97-a319-2fdbf3aa882a}" \
+            --whats-new-zh "${INPUT_WHATS_NEW_ZH:-}" \
+            --whats-new-en "${INPUT_WHATS_NEW_EN:-}" \
+            --output-json "$RUNNER_TEMP/testflight_distribute_report.json"
+
+      - name: Cleanup Ephemeral Files
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP"/asc_auth_*.p8 "$RUNNER_TEMP/testflight_distribute_report.json" || true

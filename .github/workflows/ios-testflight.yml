@@ -159,6 +159,16 @@ jobs:
       - name: Run Static Preflight & Shader Parity Gates
         run: |
           set -euo pipefail
+          python3 - "$GITHUB_WORKSPACE/ci-repo/.github/workflows/ios-testflight.yml" "$GITHUB_WORKSPACE/ci-repo/.github/scripts/asc_testflight_distribute.py" <<'PY'
+          import pathlib, sys
+          wf_txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          dist_path = pathlib.Path(sys.argv[2])
+          assert dist_path.is_file(), f"Missing TestFlight distribution gate script: {dist_path}"
+          dist_txt = dist_path.read_text(encoding="utf-8")
+          for token in ("/betaGroups", "relationships/builds", "hasAccessToAllBuilds", "betaBuildLocalizations", "usesNonExemptEncryption", "IN_BETA_TESTING"):
+              assert token in wf_txt and token in dist_txt, f"TestFlight auto-distribute contract token {token!r} missing!"
+          print("[Preflight] TestFlight internal auto-distribute & IN_BETA_TESTING contract verified.")
+          PY
           cd "$RUNNER_TEMP/src"
           if [ -f Scripts/image_to_3d_stencil.py ]; then
             python3 Scripts/image_to_3d_stencil.py --self-test
@@ -544,10 +554,10 @@ jobs:
           fi
 
           ASC_STEP_ENV="$RUNNER_TEMP/asc_attached.env"
-          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" "$ASC_STEP_ENV" "$SHORT_VER" "$SUBMIT_FOR_REVIEW" "$RUNNER_TEMP/src" <<'PY'
-          import base64, json, pathlib, re, shlex, subprocess, sys, time, urllib.error, urllib.request
+          python3 - "$P8_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" "$ASC_APP_ID" "$BUNDLE_VER" "$GITHUB_ENV" "$ASC_STEP_ENV" "$SHORT_VER" "$SUBMIT_FOR_REVIEW" "$RUNNER_TEMP/src" "$GITHUB_WORKSPACE/ci-repo/.github/scripts/asc_testflight_distribute.py" <<'PY'
+          import base64, json, os, pathlib, re, shlex, subprocess, sys, time, urllib.error, urllib.request
 
-          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env, step_env, short_ver, submit_flag, src_root = sys.argv[1:11]
+          p8_path, key_id, issuer_id, app_id, expected_build_str, github_env, step_env, short_ver, submit_flag, src_root, dist_script = sys.argv[1:12]
           min_build = int(expected_build_str)
 
           def b64u(data: bytes) -> str:
@@ -626,6 +636,23 @@ jobs:
                   "data": {"type": "builds", "id": b_id, "attributes": {"usesNonExemptEncryption": False}}
               })
               print(f"[ASC] Patched usesNonExemptEncryption=false on Build {b_num} ({b_id})")
+
+          # 1b. MANDATORY TestFlight Internal Distribution & IN_BETA_TESTING Hard Gate:
+          #     Sync internal /betaGroups (hasAccessToAllBuilds=true) + team betaTesters +
+          #     POST /v1/betaGroups/{group_id}/relationships/builds + bilingual betaBuildLocalizations,
+          #     then read-back assert processingState == VALID & internalBuildState == IN_BETA_TESTING.
+          print(f"[ASC] Distributing VALID Build {b_num} ({b_id}) to internal TestFlight betaGroups and verifying IN_BETA_TESTING...")
+          subprocess.check_call([
+              sys.executable,
+              dist_script,
+              "--app-id", app_id,
+              "--key-id", key_id,
+              "--issuer-id", issuer_id,
+              "--p8-path", p8_path,
+              "--build-id", b_id,
+              "--build-number", b_num,
+              "--src-root", src_root,
+          ])
 
           # 2. Resolve or create iOS appStoreVersion matching short_ver (e.g. 1.0.1 after 1.0 approval)
           EDITABLE_STATES = {
