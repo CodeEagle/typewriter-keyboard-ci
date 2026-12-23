@@ -1,8 +1,8 @@
 {
   "source_ref": "main",
-  "source_sha": "8844c5c16fadec09e904323b49c05198567446c0",
+  "source_sha": "ae3077b30c4edd4e741ab4d2a22342d199b621f9",
   "build_number": "",
   "submit_for_review": false,
   "sync_pricing_usd": "6.99",
-  "notes": "V502+V503/V503B: 无外框 3D 键帽候选词抽屉、右上角正圆 3D 工具键帽、全界面 3D 机械连杆闭环（0 悬空断杆）、17 梳齿顶冠防切边与全皮肤黄金基线对齐，5/5 云端门禁全绿通过"
+  "notes": "V504: 彻底根治深色系统底板候选词栏黑字及 XPC 快照抢跑变色（0.50s 降级防抖锁 + .alert/windowScene.screen 隔离 + .appex trait 统一委托），长文/连续打字 O(1) 截断与增量哈希消除卡顿，冷启动缓存解耦 CFBundleVersion，剪贴板 100% 仅限用户手动点击触发"
 }
