@@ -1,8 +1,8 @@
 {
   "source_ref": "main",
-  "source_sha": "6c6692abb72c963de5ff7faf55e1778a3294db7d",
+  "source_sha": "8844c5c16fadec09e904323b49c05198567446c0",
   "build_number": "",
   "submit_for_review": false,
   "sync_pricing_usd": "6.99",
-  "notes": "V499 (6c6692ab): fix post-Emoji candidate bar & immediate predictions, stop English-switch Shift vibration with occasional micro-sparks, and fix landscape keycap overlap & globe bar (submit_for_review=false)"
+  "notes": "V502+V503/V503B: 无外框 3D 键帽候选词抽屉、右上角正圆 3D 工具键帽、全界面 3D 机械连杆闭环（0 悬空断杆）、17 梳齿顶冠防切边与全皮肤黄金基线对齐，5/5 云端门禁全绿通过"
 }
