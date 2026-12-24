@@ -307,7 +307,7 @@ jobs:
           if [ -f Core/Cargo.toml ]; then
             if [ "$(uname -m)" = "x86_64" ]; then
               MAC_RUST_TARGET="x86_64-apple-darwin"
-              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+              SIM_RUST_TARGET="x86_64-apple-ios"
             else
               MAC_RUST_TARGET="aarch64-apple-darwin"
               SIM_RUST_TARGET="aarch64-apple-ios-sim"
@@ -1055,7 +1055,7 @@ jobs:
           if [ -f Core/Cargo.toml ]; then
             SIM_RUST_TARGET="aarch64-apple-ios-sim"
             if [ "$(uname -m)" = "x86_64" ]; then
-              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+              SIM_RUST_TARGET="x86_64-apple-ios"
             fi
             rustup target add "$SIM_RUST_TARGET" >/dev/null 2>&1
             mkdir -p Core/target/apple
@@ -1395,7 +1395,7 @@ jobs:
           if [ -f Core/Cargo.toml ]; then
             SIM_RUST_TARGET="aarch64-apple-ios-sim"
             if [ "$(uname -m)" = "x86_64" ]; then
-              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+              SIM_RUST_TARGET="x86_64-apple-ios"
             fi
             rustup target add "$SIM_RUST_TARGET" >/dev/null 2>&1
             mkdir -p Core/target/apple
