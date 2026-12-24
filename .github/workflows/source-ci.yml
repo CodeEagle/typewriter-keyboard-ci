@@ -79,7 +79,7 @@ on:
       macos_runner:
         description: macOS Apple Silicon runner label (macos-26 fallback or xcode-27)
         required: false
-        default: macos-26
+        default: macos-26-intel
         type: string
 
 permissions:
@@ -215,7 +215,7 @@ jobs:
 
   ios-swiftpm:
     if: ${{ github.event_name == 'push' || inputs.run_ios }}
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 30
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
@@ -305,25 +305,32 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
           if [ -f Core/Cargo.toml ]; then
-            rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim >/dev/null 2>&1
+            if [ "$(uname -m)" = "x86_64" ]; then
+              MAC_RUST_TARGET="x86_64-apple-darwin"
+              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+            else
+              MAC_RUST_TARGET="aarch64-apple-darwin"
+              SIM_RUST_TARGET="aarch64-apple-ios-sim"
+            fi
+            rustup target add "$MAC_RUST_TARGET" aarch64-apple-ios "$SIM_RUST_TARGET" >/dev/null 2>&1
             mkdir -p Core/target/apple
-            if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-darwin > "$RUNNER_TEMP/rust_mac.log" 2>&1; then
-              echo "::error::Rust macOS build failed"
+            if ! cargo build --release --manifest-path Core/Cargo.toml --target "$MAC_RUST_TARGET" > "$RUNNER_TEMP/rust_mac.log" 2>&1; then
+              echo "::error::Rust macOS ($MAC_RUST_TARGET) build failed"
               grep -E "^(error| --> )" "$RUNNER_TEMP/rust_mac.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_mac.log"
               exit 1
             fi
-            cp Core/target/aarch64-apple-darwin/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+            cp "Core/target/${MAC_RUST_TARGET}/release/libtypewriter_core.a" Core/target/apple/libtypewriter_core.a
             if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios > "$RUNNER_TEMP/rust_ios.log" 2>&1; then
               echo "::error::Rust iOS device build failed"
               grep -E "^(error| --> )" "$RUNNER_TEMP/rust_ios.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_ios.log"
               exit 1
             fi
-            if ! cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1; then
-              echo "::error::Rust iOS sim build failed"
+            if ! cargo build --release --manifest-path Core/Cargo.toml --target "$SIM_RUST_TARGET" > "$RUNNER_TEMP/rust_sim.log" 2>&1; then
+              echo "::error::Rust iOS sim ($SIM_RUST_TARGET) build failed"
               grep -E "^(error| --> )" "$RUNNER_TEMP/rust_sim.log" | head -n 50 || tail -n 30 "$RUNNER_TEMP/rust_sim.log"
               exit 1
             fi
-            echo "- **ios-swiftpm (Rust Apple staticlibs)**: built" >> "$GITHUB_STEP_SUMMARY"
+            echo "- **ios-swiftpm (Rust Apple staticlibs)**: built ($MAC_RUST_TARGET / aarch64-apple-ios / $SIM_RUST_TARGET)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Run SwiftPM release tests
@@ -950,7 +957,7 @@ jobs:
   ios-visual-verify:
     needs: [ios-swiftpm]
     if: ${{ !cancelled() && (github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual)) && (needs.ios-swiftpm.result == 'success' || needs.ios-swiftpm.result == 'skipped') }}
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
@@ -1046,10 +1053,14 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
           if [ -f Core/Cargo.toml ]; then
-            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            SIM_RUST_TARGET="aarch64-apple-ios-sim"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+            fi
+            rustup target add "$SIM_RUST_TARGET" >/dev/null 2>&1
             mkdir -p Core/target/apple
-            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
-            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+            cargo build --release --manifest-path Core/Cargo.toml --target "$SIM_RUST_TARGET" > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp "Core/target/${SIM_RUST_TARGET}/release/libtypewriter_core.a" Core/target/apple/libtypewriter_core.a
           fi
 
       - name: Build TypewriterKeyboardApp for iOS Simulator
@@ -1294,7 +1305,7 @@ jobs:
 
   ios-ime-parity:
     if: ${{ inputs.run_ios_ime_parity }}
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 30
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
@@ -1382,10 +1393,14 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/src"
           if [ -f Core/Cargo.toml ]; then
-            rustup target add aarch64-apple-ios-sim >/dev/null 2>&1
+            SIM_RUST_TARGET="aarch64-apple-ios-sim"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              SIM_RUST_TARGET="x86_64-apple-ios-sim"
+            fi
+            rustup target add "$SIM_RUST_TARGET" >/dev/null 2>&1
             mkdir -p Core/target/apple
-            cargo build --release --manifest-path Core/Cargo.toml --target aarch64-apple-ios-sim > "$RUNNER_TEMP/rust_sim.log" 2>&1
-            cp Core/target/aarch64-apple-ios-sim/release/libtypewriter_core.a Core/target/apple/libtypewriter_core.a
+            cargo build --release --manifest-path Core/Cargo.toml --target "$SIM_RUST_TARGET" > "$RUNNER_TEMP/rust_sim.log" 2>&1
+            cp "Core/target/${SIM_RUST_TARGET}/release/libtypewriter_core.a" Core/target/apple/libtypewriter_core.a
           fi
 
       - name: Boot iOS Simulator and compare Keysmith vs Apple System IME

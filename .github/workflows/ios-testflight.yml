@@ -31,7 +31,7 @@ on:
       macos_runner:
         description: "macOS Apple Silicon runner label (macos-26 fallback or xcode-27)"
         required: false
-        default: "macos-26"
+        default: "macos-26-intel"
         type: string
 
 permissions:
@@ -47,7 +47,7 @@ env:
 jobs:
   ios-testflight:
     name: Cloud Archive All 11 Targets & Upload to TestFlight
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - name: Checkout Public CI Repo
