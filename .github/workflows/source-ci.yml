@@ -347,8 +347,8 @@ jobs:
           done
           SKIP_ARGS=()
           META_NOTE=""
-          if ! swift -e 'import Metal; import Foundation; exit(MTLCreateSystemDefaultDevice() != nil ? 0 : 1)' 2>/dev/null; then
-            echo "Headless VM without Metal GPU detected; skipping 3 Metal-pixel tests (running all IME/Glide/Geometry/Spring/UI tests)"
+          if ! swift -e 'import Metal; import Foundation; guard let d = MTLCreateSystemDefaultDevice() else { exit(1) }; let n = d.name.lowercased(); if n.contains("virtual") || n.contains("software") || n.contains("vmware") { exit(1) }; if let o = d as? NSObject, o.responds(to: NSSelectorFromString("architecture")) { guard let a = o.value(forKey: "architecture") as? NSObject, let an = a.value(forKey: "name") as? String, !an.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { exit(1) } }; exit(0)' 2>/dev/null; then
+            echo "Headless VM without physical Metal GPU architecture detected; skipping 3 Metal-pixel tests (running all IME/Glide/Geometry/Spring/UI tests)"
             SKIP_ARGS=(--skip "testAll32KeysCascadingLinkageZeroBottomOverrunArmHighlightsAndStationarySpaceYokes|testThreeStageCascadingMechanicsNanoBananaPBRSharpTextAndQuickPathComet|testTrue3DKinematicBottomLinkageAndDefaultKeyWearProgression")
             META_NOTE=" [headless-no-metal: 3 GPU pixel tests skipped]"
           fi
