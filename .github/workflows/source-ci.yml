@@ -216,7 +216,7 @@ jobs:
   ios-swiftpm:
     if: ${{ github.event_name == 'push' || inputs.run_ios }}
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
@@ -958,7 +958,7 @@ jobs:
     needs: [ios-swiftpm]
     if: ${{ !cancelled() && (github.event_name == 'push' || (inputs.run_ios && inputs.run_ios_visual)) && (needs.ios-swiftpm.result == 'success' || needs.ios-swiftpm.result == 'skipped') }}
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
-    timeout-minutes: 60
+    timeout-minutes: 105
     steps:
       - name: Select Xcode 27+ & Assert iOS 27+ SDK
         run: |
@@ -1170,6 +1170,7 @@ jobs:
         if: ${{ steps.check_ios_visual.outputs.exists == 'true' }}
         env:
           EXPORT_IOS_BASELINES: ${{ inputs.export_ios_baselines }}
+          KEEP_SIMULATOR_BOOTED: "1"
         run: |
           cd "$RUNNER_TEMP/src"
           bash Scripts/ios_visual_capture.sh "$RUNNER_TEMP/ios_preview" "$SIM_APP_PATH"
