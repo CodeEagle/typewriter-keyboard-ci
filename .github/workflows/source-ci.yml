@@ -7,8 +7,15 @@ on:
       - ".github/workflows/ios-testflight.yml"
       - ".github/workflows/appstore-sync.yml"
       - ".github/workflows/android-google-play.yml"
+      - ".github/workflows/asc-price-schedule.yml"
+      - ".github/workflows/asc-live-promo.yml"
       - "testflight-target.json"
       - "appstore-target.json"
+      - "price-schedule-target.json"
+      - "promo-target.json"
+      - "scripts/asc_set_price_schedule.py"
+      - "scripts/asc_set_promo.py"
+      - "tests/**"
   workflow_dispatch:
     inputs:
       source_ref:

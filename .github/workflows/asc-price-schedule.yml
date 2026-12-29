@@ -27,6 +27,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Run price schedule unit tests
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml)
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
       - name: Apply & verify App Store Connect price schedule
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}

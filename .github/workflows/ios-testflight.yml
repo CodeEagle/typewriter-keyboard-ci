@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     paths:
-      - ".github/workflows/ios-testflight.yml"
       - "testflight-target.json"
   workflow_dispatch:
     inputs:

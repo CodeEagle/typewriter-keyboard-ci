@@ -20,6 +20,7 @@ import urllib.request
 from typing import Any, Callable
 
 ASC_BASE_URL = "https://api.appstoreconnect.apple.com"
+TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 def normalize_price(value: Any) -> Decimal:
@@ -106,14 +107,38 @@ def load_and_validate_config(path: str) -> dict[str, Any]:
     }
 
 
-def has_active_promo(cfg: dict[str, Any], today: datetime.date | None = None) -> bool:
+def _resolve_ref_date(
+    today: datetime.date | None = None,
+    now_utc: datetime.datetime | None = None,
+) -> datetime.date:
+    """Resolve conservative reference calendar date in UTC-12 (AoE).
+
+    App Store Connect applies startDate/endDate per storefront local calendar
+    date. Using UTC-12 guarantees no storefront is still on the previous day
+    when a promo protection window closes or an interval is pruned.
+    """
+    if today is not None:
+        return today
+    now = now_utc if now_utc is not None else datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    else:
+        now = now.astimezone(datetime.timezone.utc)
+    return (now - datetime.timedelta(hours=12)).date()
+
+
+def has_active_promo(
+    cfg: dict[str, Any],
+    today: datetime.date | None = None,
+    now_utc: datetime.datetime | None = None,
+) -> bool:
     """Return True if the schedule contains an active or upcoming limited-time promo.
 
     A limited-time promo is active/upcoming whenever any manual_prices entry has
-    a finite end_date strictly after `today` (since Apple's endDate is the date
-    on which the next price takes effect).
+    a finite end_date strictly after the conservative UTC-12 reference date
+    (since Apple's endDate is the date on which the next price takes effect).
     """
-    ref_date = today or datetime.datetime.now(datetime.timezone.utc).date()
+    ref_date = _resolve_ref_date(today=today, now_utc=now_utc)
     for entry in cfg.get("manual_prices") or []:
         end_date_str = entry.get("end_date")
         if end_date_str:
@@ -121,6 +146,50 @@ def has_active_promo(cfg: dict[str, Any], today: datetime.date | None = None) ->
             if ref_date < end_d:
                 return True
     return False
+
+
+def resolve_effective_manual_prices(
+    manual_prices: list[dict[str, Any]],
+    today: datetime.date | None = None,
+    now_utc: datetime.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Drop expired intervals and normalize already-started current intervals.
+
+    - Entries with ``end_date <= ref_date`` have already ended and are dropped
+      so we never POST past dates to Apple (which causes HTTP 409).
+    - Entries that are already in effect (``start_date <= ref_date`` and
+      ``end_date is None or end_date > ref_date``) have ``start_date``
+      normalized to ``None`` (immediate effective price).
+    - Raises ``ValueError`` if all intervals have expired.
+    """
+    ref_date = _resolve_ref_date(today=today, now_utc=now_utc)
+    effective: list[dict[str, Any]] = []
+    for entry in manual_prices:
+        start_str: str | None = entry.get("start_date")
+        end_str: str | None = entry.get("end_date")
+        end_d = datetime.date.fromisoformat(end_str) if end_str is not None else None
+        if end_d is not None and end_d <= ref_date:
+            continue
+
+        start_d = datetime.date.fromisoformat(start_str) if start_str is not None else None
+        norm_start: str | None = start_str
+        if start_d is not None and start_d <= ref_date:
+            norm_start = None
+
+        effective.append(
+            {
+                "price": entry["price"],
+                "start_date": norm_start,
+                "end_date": end_str,
+            }
+        )
+
+    if not effective:
+        raise ValueError(
+            f"All manual_prices entries have expired on or before {ref_date.isoformat()}; "
+            "no effective price remains to apply."
+        )
+    return effective
 
 
 def b64u(data: bytes) -> str:
@@ -171,24 +240,44 @@ def make_jwt(key_id: str, issuer_id: str, p8_path: str, now: int | None = None) 
     return f"{hdr}.{pay}.{b64u(der_to_raw_ecdsa(der))}"
 
 
-def make_asc_requester(key_id: str, issuer_id: str, p8_path: str) -> Callable[[str, str, Any], dict[str, Any]]:
-    """Build an authenticated App Store Connect REST API v1 requester."""
+def make_asc_requester(
+    key_id: str,
+    issuer_id: str,
+    p8_path: str,
+    max_retries: int = 3,
+    base_backoff: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> Callable[[str, str, Any], dict[str, Any]]:
+    """Build an authenticated App Store Connect REST API v1 requester with retries."""
 
     def asc(method: str, path: str, body: Any = None) -> dict[str, Any]:
         url = path if path.startswith("http") else f"{ASC_BASE_URL}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {make_jwt(key_id, issuer_id, p8_path)}")
-        req.add_header("Accept", "application/json")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-                return json.loads(raw.decode("utf-8")) if raw else {}
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", "replace")[:800]
-            raise RuntimeError(f"{method} {path} failed: HTTP {exc.code} {err_body}") from exc
+
+        for attempt in range(max_retries + 1):
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("Authorization", f"Bearer {make_jwt(key_id, issuer_id, p8_path)}")
+            req.add_header("Accept", "application/json")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with opener(req, timeout=30) as resp:
+                    raw = resp.read()
+                    return json.loads(raw.decode("utf-8")) if raw else {}
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "replace")[:800]
+                if exc.code in TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                    sleep_fn(base_backoff * (2**attempt))
+                    continue
+                raise RuntimeError(f"{method} {path} failed: HTTP {exc.code} {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt < max_retries:
+                    sleep_fn(base_backoff * (2**attempt))
+                    continue
+                raise RuntimeError(f"{method} {path} network error: {exc}") from exc
+
+        raise RuntimeError(f"{method} {path} failed after {max_retries + 1} attempts")
 
     return asc
 
@@ -289,14 +378,13 @@ def build_price_schedule_payload(
     }
 
 
-def verify_price_schedule(
+def _verify_price_schedule_once(
     asc_req: Callable[[str, str, Any], dict[str, Any]],
     schedule_id: str,
     base_territory: str,
     expected_entries: list[dict[str, Any]],
     expected_point_ids: dict[Decimal, str],
 ) -> list[dict[str, Any]]:
-    """Read back baseTerritory & manualPrices and hard-assert every expected entry."""
     bt_resp = asc_req("GET", f"/v1/appPriceSchedules/{schedule_id}/baseTerritory", None)
     actual_bt = str(((bt_resp.get("data") or {}).get("id")) or "").upper()
     if actual_bt != base_territory:
@@ -336,7 +424,22 @@ def verify_price_schedule(
             }
         )
 
+    base_observed = [
+        row for row in observed if not row["territory"] or str(row["territory"]).upper() == base_territory
+    ]
+    if len(base_observed) != len(expected_entries):
+        observed_desc = ", ".join(
+            f"${r['customer_price']} (start={r['start_date']}, end={r['end_date']}, terr={r['territory']})"
+            for r in base_observed
+        )
+        raise RuntimeError(
+            f"Read-back manualPrices count mismatch for {base_territory}: "
+            f"expected {len(expected_entries)}, got {len(base_observed)}. "
+            f"Observed manualPrices: [{observed_desc}]"
+        )
+
     missing_entries: list[dict[str, Any]] = []
+    matched_indices: set[int] = set()
     for exp in expected_entries:
         exp_price: Decimal = exp["price"]
         exp_start: str | None = exp["start_date"]
@@ -344,8 +447,8 @@ def verify_price_schedule(
         exp_pt_id = expected_point_ids[exp_price]
 
         matched = False
-        for row in observed:
-            if row["territory"] and str(row["territory"]).upper() != base_territory:
+        for idx, row in enumerate(base_observed):
+            if idx in matched_indices:
                 continue
             if row["customer_price"] != exp_price:
                 continue
@@ -358,10 +461,12 @@ def verify_price_schedule(
                 actual_start = row["start_date"]
                 if actual_start is None or (exp_end is not None and str(actual_start) < exp_end):
                     matched = True
+                    matched_indices.add(idx)
                     break
             else:
                 if row["start_date"] == exp_start:
                     matched = True
+                    matched_indices.add(idx)
                     break
         if not matched:
             missing_entries.append(exp)
@@ -372,7 +477,7 @@ def verify_price_schedule(
         )
         observed_desc = ", ".join(
             f"${r['customer_price']} (start={r['start_date']}, end={r['end_date']}, terr={r['territory']})"
-            for r in observed
+            for r in base_observed
         )
         raise RuntimeError(
             f"Read-back assertion failed; missing expected manualPrices: [{missing_desc}]. "
@@ -380,6 +485,37 @@ def verify_price_schedule(
         )
 
     return observed
+
+
+def verify_price_schedule(
+    asc_req: Callable[[str, str, Any], dict[str, Any]],
+    schedule_id: str,
+    base_territory: str,
+    expected_entries: list[dict[str, Any]],
+    expected_point_ids: dict[Decimal, str],
+    max_attempts: int = 4,
+    retry_delay: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[dict[str, Any]]:
+    """Read back baseTerritory & manualPrices with propagation retries and hard assertions."""
+    last_err: RuntimeError | None = None
+    for attempt in range(max_attempts):
+        try:
+            return _verify_price_schedule_once(
+                asc_req=asc_req,
+                schedule_id=schedule_id,
+                base_territory=base_territory,
+                expected_entries=expected_entries,
+                expected_point_ids=expected_point_ids,
+            )
+        except RuntimeError as exc:
+            last_err = exc
+            if attempt + 1 < max_attempts:
+                sleep_fn(retry_delay)
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 def format_summary_table(
@@ -407,15 +543,22 @@ def format_summary_table(
 def apply_price_schedule(
     cfg: dict[str, Any],
     asc_req: Callable[[str, str, Any], dict[str, Any]],
+    today: datetime.date | None = None,
+    now_utc: datetime.datetime | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Resolve price points, POST /v1/appPriceSchedules, and hard-assert read-back."""
+    """Resolve effective intervals, POST /v1/appPriceSchedules, and hard-assert read-back."""
     app_id: str = cfg["app_id"]
     base_territory: str = cfg["base_territory"]
-    manual_prices: list[dict[str, Any]] = cfg["manual_prices"]
+    effective_prices = resolve_effective_manual_prices(
+        cfg["manual_prices"],
+        today=today,
+        now_utc=now_utc,
+    )
 
-    target_prices = {entry["price"] for entry in manual_prices}
+    target_prices = {entry["price"] for entry in effective_prices}
     price_point_ids = resolve_price_points(asc_req, app_id, base_territory, target_prices)
-    payload = build_price_schedule_payload(app_id, base_territory, manual_prices, price_point_ids)
+    payload = build_price_schedule_payload(app_id, base_territory, effective_prices, price_point_ids)
 
     created = asc_req("POST", "/v1/appPriceSchedules", payload)
     schedule_id = str(((created.get("data") or {}).get("id")) or app_id)
@@ -424,8 +567,9 @@ def apply_price_schedule(
         asc_req=asc_req,
         schedule_id=schedule_id,
         base_territory=base_territory,
-        expected_entries=manual_prices,
+        expected_entries=effective_prices,
         expected_point_ids=price_point_ids,
+        sleep_fn=sleep_fn,
     )
     return observed
 
