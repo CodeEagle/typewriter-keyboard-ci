@@ -1,0 +1,8 @@
+{
+  "app_id": "6841386928",
+  "base_territory": "USA",
+  "manual_prices": [
+    {"price": "2.99", "start_date": null, "end_date": "2027-01-05"},
+    {"price": "6.99", "start_date": "2027-01-05", "end_date": null}
+  ]
+}

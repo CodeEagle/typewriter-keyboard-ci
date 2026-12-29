@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      sync_pricing:
+        description: "Explicitly sync App Store pricing from price-schedule-target.json (skipped automatically while a limited-time promo is active)"
+        required: false
+        default: false
+        type: boolean
       macos_runner:
         description: "macOS Apple Silicon runner label (macos-26 fallback or xcode-27)"
         required: false
@@ -541,17 +546,21 @@ jobs:
           fi
           echo "- **ios-testflight**: uploaded KeyboardSmith v${SHORT_VER} (Build ${BUNDLE_VER}, \`${SHORT_SHA}\`, SDK \`${DT_SDK_NAME}\`, prior ASC max \`${ASC_MAX_BUILD:-0}\`, 0 ITMS-90725 warnings) -> App Store Connect TestFlight" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Sync $6.99 USD Global Buyout Pricing via asc CLI
+      - name: Optional Pricing Sync (Protected Against Promo Overwrite)
+        if: ${{ inputs.sync_pricing == true }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
-          if ! command -v asc >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install asc >/dev/null 2>&1 || true
-          fi
-          if command -v asc >/dev/null 2>&1; then
-            ASC_BYPASS_KEYCHAIN=1 ASC_PRIVATE_KEY_PATH="$P8_PATH" asc app-setup pricing set --app 6841386928 --price 6.99 --base-territory USA || true
+          if [ -f "ci-repo/price-schedule-target.json" ] && [ -f "ci-repo/scripts/asc_set_price_schedule.py" ]; then
+            if python3 ci-repo/scripts/asc_set_price_schedule.py --check-active-promo ci-repo/price-schedule-target.json; then
+              echo "Skipping pricing sync to preserve active limited-time promo schedule."
+              exit 0
+            fi
+            ASC_PRIVATE_KEY_PATH="$P8_PATH" python3 ci-repo/scripts/asc_set_price_schedule.py ci-repo/price-schedule-target.json
+          else
+            echo "Skipping pricing sync: price-schedule-target.json or asc_set_price_schedule.py not found."
           fi
 
       - name: Wait for VALID Build, Safely Replace Active ASC 1.0 Build & Validate Zero Errors

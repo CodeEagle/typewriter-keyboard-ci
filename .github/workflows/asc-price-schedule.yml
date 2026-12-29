@@ -1,0 +1,45 @@
+name: ASC Price Schedule
+
+# Applies the declarative App Store Connect pricing schedule in
+# price-schedule-target.json via App Store Connect REST API v1 and
+# hard-asserts the read-back manualPrices schedule.
+# Changes pricing only; never modifies promotionalText or submits for review.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "price-schedule-target.json"
+      - "scripts/asc_set_price_schedule.py"
+      - ".github/workflows/asc-price-schedule.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: twk-asc-price-schedule
+  cancel-in-progress: false
+
+jobs:
+  set-price-schedule:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply & verify App Store Connect price schedule
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASC_KEY_ID:-}" ] || [ -z "${ASC_ISSUER_ID:-}" ] || [ -z "${ASC_PRIVATE_KEY_BASE64:-}" ]; then
+            echo "::error::Missing ASC_KEY_ID / ASC_ISSUER_ID / ASC_PRIVATE_KEY_BASE64 secrets"
+            exit 1
+          fi
+          P8="$RUNNER_TEMP/asc.p8"
+          trap 'rm -f "$P8"' EXIT
+          printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 --decode > "$P8"
+          chmod 600 "$P8"
+          ASC_PRIVATE_KEY_PATH="$P8" python3 scripts/asc_set_price_schedule.py price-schedule-target.json
