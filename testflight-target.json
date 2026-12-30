@@ -1,8 +1,7 @@
 {
   "source_ref": "main",
-  "source_sha": "ae3077b30c4edd4e741ab4d2a22342d199b621f9",
+  "source_sha": "ca17ff1fd052686b565aa4ac8287982933fa0d9b",
   "build_number": "",
   "submit_for_review": false,
-  "sync_pricing_usd": "6.99",
-  "notes": "V504: 彻底根治深色系统底板候选词栏黑字及 XPC 快照抢跑变色（0.50s 降级防抖锁 + .alert/windowScene.screen 隔离 + .appex trait 统一委托），长文/连续打字 O(1) 截断与增量哈希消除卡顿，冷启动缓存解耦 CFBundleVersion，剪贴板 100% 仅限用户手动点击触发"
+  "notes": "移除快捷工具栏自定义面板按键右上角红点；支持5层本地输入历史个性化；深色底板锁定防变色；Jetsam 内存与缓存优化；坚持纯手动剪贴板策略"
 }
